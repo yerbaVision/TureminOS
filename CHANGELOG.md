@@ -4,7 +4,8 @@ What is new in each firmware release. The section of a version is shown in the a
 (Settings → TureminOS → What's new) before installing, and becomes the GitHub release text.
 This text is public: no personal details. Keep lines short (the board sends them line by line).
 
-## Unreleased
+## v1.17.4
+- App on the iPhone: typing in text fields works again (e.g. the WiFi password).
 - TureminOS is open source (GPL-3.0): the code of the firmware and the app is on github.com/yerbaVision/TureminOS.
 
 ## v1.17.3

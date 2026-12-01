@@ -5,9 +5,6 @@ The Turemin runs **TureminOS** (its firmware). Status: TureminOS v1.17.3. What c
 Names in **bold** are the labels on the device or in the app. "SL" and "SR" are the left and
 the right sensor.
 
-TureminOS is open source (GPL-3.0): read, change and build it yourself, code and build guide at
-[github.com/yerbaVision/TureminOS](https://github.com/yerbaVision/TureminOS). Own builds install over USB (turemin.com/flash).
-
 ## Contents
 1. [The idea](#1-the-idea)
 2. [Getting started](#2-getting-started)

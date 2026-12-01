@@ -2179,7 +2179,11 @@
 // them; focus that comes from nowhere is dropped. typeIn(el) = our own focus after a click (pair code, save name).
 (() => {
   const TEXT = 'input:not([type]), input[type=text], input[type=password], input[type=number], input[type=search], input[type=email], textarea';
-  const lock = root => root.querySelectorAll(TEXT).forEach(el => { if (!el.readOnly) { el.readOnly = true; el.dataset.ro = "1"; } });
+  // only fields seen for the first time, never the one being typed in: the MutationObserver below runs on every DOM change
+  // (WiFi status, network list, log) and used to lock the focused field again = no input (iPhone, 2026-12-01)
+  const lock = root => root.querySelectorAll(TEXT).forEach(el => {
+    if (!el.readOnly && !el.dataset.ro && el !== document.activeElement) { el.readOnly = true; el.dataset.ro = "1"; }
+  });
   const unlock = el => { if (el && el.dataset && el.dataset.ro) { el.readOnly = false; } };
   document.addEventListener("pointerdown", e => unlock(e.target.closest && e.target.closest(TEXT)), true);
   document.addEventListener("focusout", e => { const el = e.target; if (el.dataset && el.dataset.ro) el.readOnly = true; }, true);
