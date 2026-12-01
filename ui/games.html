@@ -1,0 +1,1167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Turemin Games</title>
+<style>
+  :root { --bg: #05070b; --line: #1d2633; --text: #dfe7f0; --muted: #6b7f92; --amber: #ffb24a; --cyan: #35d3f0;
+          --orange: #ff5a1f; --green: #5fe08a; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+               font: 15px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 12px; align-items: center;
+         justify-content: center; padding: 10px; color: var(--muted); font-size: 13px; }
+  button { background: #111923; color: var(--text); border: 1px solid var(--line); border-radius: 8px;
+           padding: 6px 12px; font: inherit; cursor: pointer; }
+  #status.ok { color: var(--green); }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="bar">
+  <span id="status">not connected</span>
+  <button id="usb" hidden>Connect USB (Chrome)</button>
+  <span id="keys"></span>
+</div>
+<script>
+// Turemin games on a big screen: Pong, Flappy Hand, hand duel. The board streams both hand heights
+// ("hands on" -> "H <left> <right> <left there> <right there> <pitch side L|R>", 40/s); the games run here.
+// Served by the board at /games (menu) and /pong (starts Pong), or opened locally in Chrome (Web Serial).
+const cv = document.getElementById("c"), g = cv.getContext("2d");
+const statusEl = document.getElementById("status"), usbBtn = document.getElementById("usb"), keysEl = document.getElementById("keys");
+// colours from the CSS variables, read once per frame (getComputedStyle 50-100 times per frame cost the big-screen laptop)
+let cssCache = {};
+const C = n => cssCache[n] ?? (cssCache[n] = getComputedStyle(document.documentElement).getPropertyValue("--" + n).trim());
+let send = () => {};
+let hand = [0.5, 0.5], there = [false, false], pitchSide = 1;  // per side: 0 left, 1 right; 0 = low .. 1 = high
+let turSound = true, game = null, linked = false, menuSel = 0;
+
+// ---------- connection ----------
+function onLine(line) {
+  if (line.startsWith("HS ")) { hsUI.line(line.split(" ")); return; }
+  if (line.startsWith("ALLES1 ")) {  // "ALLES1 <on> <portal> <sound> <scanner mode>" (or the status form "ALLES1 <on> portal <n> ...")
+    const p = line.split(" "); alles1 = p[1] === "1"; portal = +(p[2] === "portal" ? p[3] : p[2]) || 0;
+    if (p[2] !== "portal" && p.length > 4) scMode = +p[4] || 0;
+    applyPortal(); if (!game) menuSel = 0; return; }
+  if (line.startsWith("WEBGAME ")) {  // the Turemin's knob drives the page (second screen: games_web.ino)
+    const [, cmd, arg, arg2] = line.split(" ");
+    if (hsUI.state) {  // highscore letters
+      if (cmd === "turn") hsUI.turn(+arg);
+      else if (cmd === "press") hsUI.press();
+      else if (cmd === "kturn" && +arg <= 3) { hsUI.pos = +arg - 1; hsUI.turn(+arg2); }
+      else if (cmd === "knob") { if (+arg === 4) { if (hsUI.state === 1) hsUI.save(); else hsUI.state = 0; } else if (hsUI.state === 1) hsUI.pos = +arg - 1; else hsUI.state = 0; }
+      return;
+    }
+    const byKey = k => GAMES.find(x => x.key === k);
+    if (cmd === "sel") menuSel = Math.max(0, visible().indexOf(byKey(arg)));
+    else if (cmd === "start" && !game && byKey(arg)) start(byKey(arg));
+    else if (cmd === "menu") start(null);
+    else if (cmd === "press" && game) game.action();
+    else if (cmd === "knob" && game) { if (game === touch || game === scanner) game.knob(+arg); else game.action(); }
+    return;
+  }
+  if (!line.startsWith("H ")) return;
+  const p = line.split(" ");
+  there = [p[3] === "1", p[4] === "1"];
+  for (let s = 0; s < 2; s++) if (there[s]) hand[s] = parseFloat(p[1 + s]);  // no hand: keep the last height
+  pitchSide = p[5] === "L" ? 0 : 1;
+  notePlayed = p.length > 6 ? parseFloat(p[6]) : -1;
+}
+function connected(sender, how) {
+  send = sender;
+  linked = true;
+  statusEl.textContent = "connected (" + how + ")";
+  statusEl.className = "ok";
+  send("hands on");
+  applySound();
+  setInterval(() => send("hands on"), 4000);  // the board stops streaming 12 s after the last request
+}
+if (location.protocol.startsWith("http")) {
+  const ws = new WebSocket(`ws://${location.host}/ws${(() => { try { const t = localStorage.getItem("turemin-pair"); return t ? "?t=" + encodeURIComponent(t) : ""; } catch (e) { return ""; } })()}`);
+  ws.onopen = () => connected(t => ws.readyState === 1 && ws.send(t), "WiFi");
+  ws.onmessage = e => String(e.data).split("\n").forEach(onLine);
+  ws.onclose = () => { statusEl.textContent = "connection lost - reload"; statusEl.className = ""; };
+  addEventListener("beforeunload", () => { ws.send("hands off"); ws.send("gamesound off"); ws.send("set mute 0"); });
+} else if ("serial" in navigator) {
+  usbBtn.hidden = false;
+  usbBtn.onclick = async () => {
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    const enc = new TextEncoder(), writer = port.writable.getWriter();
+    connected(t => writer.write(enc.encode(t + "\n")), "USB");
+    usbBtn.hidden = true;
+    addEventListener("beforeunload", () => { writer.write(enc.encode("hands off\ngamesound off\nset mute 0\n")); });
+    const reader = port.readable.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      lines.forEach(l => onLine(l.trim()));
+    }
+  };
+} else statusEl.textContent = "open this page from the Turemin (http://turemin.local/games) or in Chrome";
+
+// Every game has a signature sound on the Turemin ("gamesound <key>": the board loads it and brings the player's sound
+// back with "gamesound off"); game events play notes on it (tur). S mutes the Turemin.
+function applySound() {
+  send(game ? "gamesound " + game.key : "gamesound off");
+  send(turSound ? "set mute 0" : "set mute 1");
+}
+const midiHz = n => 440 * 2 ** ((n - 69) / 12);
+function tur(note, ms) { if (linked && turSound) send(`gnote ${note} ${ms}`); else blip(midiHz(note), Math.min(ms, 200)); }
+
+// Best score in this browser (storage can be blocked: private window, file preview): the game runs anyway
+function loadNum(k) { try { return +(localStorage.getItem(k) || 0); } catch (e) { return 0; } }
+function saveNum(k, v) { try { localStorage.setItem(k, v); } catch (e) { } }
+const loadBest = () => loadNum("turemin-flappy"), saveBest = v => saveNum("turemin-flappy", v);
+
+// ---------- sound ----------
+let ac = null;
+function blip(hz, ms) {
+  ac = ac || new AudioContext();
+  const o = ac.createOscillator(), v = ac.createGain();
+  o.type = "square"; o.frequency.value = hz;
+  v.gain.value = 0.08;
+  o.connect(v).connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + ms / 1000);
+}
+function text(t, x, y, size, color, weight = 600) {
+  g.font = `${weight} ${size}px -apple-system, sans-serif`; g.fillStyle = color; g.textAlign = "center"; g.fillText(t, x, y);
+}
+
+// ---------- the logo face "•U•" (everywhere in the games) ----------
+// o: alpha (watermarks), look (dots move aside), flap (dots up/down like wings), dots (their colour)
+function drawFace(cx, cy, w, uColor, o = {}) {
+  const s = w / 750;                      // logo face is 750 units wide (images/turemin-logo-1.png)
+  const look = o.look || 0, flap = o.flap || 0;
+  g.save(); g.globalAlpha = o.alpha ?? 1; g.translate(cx - w / 2, cy - 141 * s);
+  g.strokeStyle = uColor; g.lineWidth = 78 * s; g.lineCap = "butt";
+  g.beginPath();                          // the U (centre line): legs, wide round corners, flat bottom
+  g.moveTo(192 * s, 7 * s);
+  g.arcTo(192 * s, 238 * s, 375 * s, 238 * s, 130 * s);
+  g.arcTo(559 * s, 238 * s, 559 * s, 7 * s, 130 * s);
+  g.lineTo(559 * s, 7 * s); g.stroke();
+  g.fillStyle = o.dots || C("orange");    // the dots: eyes, wings that beat while it climbs
+  for (const x of [63, 687]) { g.beginPath(); g.arc((x + look) * s, (60 + flap) * s, 57 * s, 0, 2 * Math.PI); g.fill(); }
+  g.restore();
+}
+const drawBird = (cx, cy, w, flap, uColor) => drawFace(cx, cy, w, uColor, { flap });
+
+// ---------- Pong ----------
+const pong = {  // (ball 14 px: its smiley face is drawn a bit larger)
+  name: "Pong", key: "pong", keys: "Space: serve / new game", sings: false,
+  reset() { this.score = [0, 0]; this.over = false; this.pad = [0.5, 0.5]; this.flash = [0, 0]; this.serve(Math.random() < 0.5 ? 1 : -1); },
+  serve(dir) { this.dir = dir; this.at = performance.now() + 900; this.ball = null; this.forced = false; },
+  action() { if (this.over) this.reset(); else if (!this.ball) { this.at = 0; this.forced = true; } },
+  frame(now, dt, W, H) {
+    const top = 90, bot = H - 50, fh = bot - top, ph = fh * 0.2, pw = 14, bs = 14, px = [40, W - 40 - pw];
+    for (let s = 0; s < 2; s++) this.pad[s] += ((1 - hand[s]) - this.pad[s]) * Math.min(1, dt * 14);
+    const py = s => top + this.pad[s] * (fh - ph);
+    if (!this.over && !this.ball && now >= this.at && (this.forced || (there[0] && there[1]))) {
+      const sp = W * 0.5, a = (Math.random() - 0.5) * 0.8;
+      this.ball = { x: W / 2, y: top + fh / 2, vx: this.dir * sp * Math.cos(a), vy: sp * Math.sin(a) };
+    }
+    const b = this.ball;
+    if (b) {
+      b.x += b.vx * dt; b.y += b.vy * dt;
+      if (b.y < top) { b.y = top; b.vy = Math.abs(b.vy); tur(55, 90); }
+      if (b.y > bot - bs) { b.y = bot - bs; b.vy = -Math.abs(b.vy); tur(53, 90); }
+      for (let s = 0; s < 2; s++) {
+        const coming = s === 0 ? b.vx < 0 : b.vx > 0, face = s === 0 ? px[0] + pw : px[1] - bs;
+        if (!coming || (s === 0 ? b.x > face : b.x < face)) continue;
+        const rel = (b.y + bs / 2 - py(s)) / ph;
+        if (rel >= -0.1 && rel <= 1.1) {
+          const sp = Math.min(Math.hypot(b.vx, b.vy) * 1.07, W * 1.6), ang = (Math.min(1, Math.max(0, rel)) - 0.5) * 1.9;
+          b.vx = (s === 0 ? 1 : -1) * sp * Math.cos(ang); b.vy = sp * Math.sin(ang); b.x = face; this.flash[s] = now;
+          tur([84, 81, 79, 76, 74, 72][Math.min(5, Math.max(0, Math.floor(rel * 6)))], 160);  // top of the paddle = high
+        }
+      }
+      if (b.x < -bs || b.x > W) {
+        const w = b.x < 0 ? 1 : 0;
+        this.score[w]++; tur(w === 0 ? 60 : 67, 700); this.ball = null;
+        if (this.score[w] >= 11) this.over = true; else this.serve(w === 0 ? 1 : -1);
+      }
+    }
+    const col = s => s === pitchSide ? C("cyan") : C("amber");
+    drawFace(W / 2, top + fh / 2, Math.min(W * 0.4, fh * 1.2), "#ffffff", { alpha: 0.05 });  // watermark
+    g.fillStyle = C("line");
+    for (let y = top; y < bot; y += 28) g.fillRect(W / 2 - 2, y, 4, 14);
+    g.fillRect(0, top - 4, W, 2); g.fillRect(0, bot + 2, W, 2);
+    for (let s = 0; s < 2; s++) {
+      text(this.score[s], s === 0 ? W / 4 : W * 3 / 4, 72, 64, col(s), 700);
+      const glow = Math.max(0, 1 - (now - this.flash[s]) / 200);
+      g.globalAlpha = there[s] ? 1 : 0.35; g.shadowColor = col(s); g.shadowBlur = 10 + 30 * glow; g.fillStyle = col(s);
+      g.beginPath(); g.roundRect(px[s], py(s), pw, ph, 7); g.fill(); g.shadowBlur = 0; g.globalAlpha = 1;
+    }
+    if (b) {  // the ball smiles: a white ball with the logo face
+      g.fillStyle = "#fff"; g.beginPath(); g.arc(b.x + bs / 2, b.y + bs / 2, bs * 0.75, 0, 7); g.fill();
+      drawFace(b.x + bs / 2, b.y + bs / 2 + 1, bs * 1.15, "#05070b", { look: b.vx > 0 ? 40 : -40 });
+    }
+    if (this.over) {
+      const w = this.score[0] > this.score[1] ? 0 : 1;
+      text(w === 0 ? "LEFT WINS" : "RIGHT WINS", W / 2, top + fh / 2 - 10, 28, col(w));
+      text("Space: new game", W / 2, top + fh / 2 + 24, 18, C("muted"), 400);
+    } else if (!b) text(there[0] && there[1] ? "get ready" : "both hands over the sensors (or Space)", W / 2, top + fh / 2 + 40, 18, C("muted"), 400);
+  },
+};
+
+// ---------- Flappy Hand ----------
+const flappy = {
+  name: "Flappy Hand", key: "flappy", keys: "Space: again after a crash", sings: true,
+  reset() { this.state = "wait"; this.score = 0; this.pipes = []; this.since = 0; this.y = null; this.best = this.best ?? loadBest(); },
+  action() { if (this.state === "dead") { this.state = "wait"; this.score = 0; this.pipes = []; } },
+  frame(now, dt, W, H) {
+    const top = 90, bot = H - 50, fh = bot - top, bw = Math.min(110, Math.max(46, Math.min(W, H) * 0.09)), bh = bw * 0.376, pipeW = bw * 1.2, bx = W * 0.25;
+    const h = hand[pitchSide], here = there[pitchSide];
+    if (here && !this.since) this.since = now;
+    if (!here) this.since = 0;
+    const target = top + bh / 2 + (1 - h) * (fh - bh);
+    if (this.y === null) this.y = target;
+    const prev = this.y;
+    if (this.state === "play" && !here) this.y += fh * 0.55 * dt; else this.y += (target - this.y) * Math.min(1, dt * 12);
+    const climbing = dt > 0 && (this.y - prev) / dt < -fh * 0.1;
+    if (this.state === "wait" && this.since && now - this.since > 600) { this.state = "play"; this.speed = W * 0.25; this.pipes = []; }
+    if (this.state === "dead" && !here && now - this.deadAt > 1500) { this.state = "wait"; this.score = 0; this.pipes = []; }
+    const gapH = fh * Math.max(0.27, 0.42 - this.score * 0.006);
+    if (this.state === "play") {
+      for (const p of this.pipes) p.x -= this.speed * dt;
+      if (this.pipes.length && this.pipes[0].x < -pipeW) this.pipes.shift();
+      const last = this.pipes[this.pipes.length - 1];
+      if (!last || last.x < W - W * 0.45) {
+        const m = gapH / 2 + 10;
+        this.pipes.push({ x: W, gap: top + m + Math.random() * (fh - 2 * m), passed: false });
+      }
+      const hw = bw / 2 - bw * 0.1, hh = bh / 2;
+      const crash = () => {
+        this.state = "dead"; this.deadAt = now; blip(110, 400); hsUI.submit("flappy", this.score);
+        if (this.score > this.best) { this.best = this.score; saveBest(this.best); this.newBest = true; } else this.newBest = false;
+      };
+      for (const p of this.pipes) {
+        if (bx + hw > p.x && bx - hw < p.x + pipeW && (this.y - hh < p.gap - gapH / 2 || this.y + hh > p.gap + gapH / 2)) { crash(); break; }
+        if (!p.passed && p.x + pipeW < bx - hw) { p.passed = true; this.score++; this.speed = Math.min(this.speed * 1.03, W * 0.6); blip(880, 40); }
+      }
+      if (this.state === "play" && this.y > bot - hh) { this.y = bot - hh; crash(); }
+    }
+    g.fillStyle = C("line"); g.fillRect(0, top - 4, W, 2); g.fillRect(0, bot + 2, W, 2);
+    for (const p of this.pipes) {
+      const g0 = p.gap - gapH / 2, g1 = p.gap + gapH / 2;
+      g.fillStyle = "#16212c"; g.fillRect(p.x, top, pipeW, g0 - top); g.fillRect(p.x, g1, pipeW, bot - g1);
+      g.fillStyle = C("green"); g.beginPath(); g.roundRect(p.x - 6, g0 - 16, pipeW + 12, 16, 6); g.roundRect(p.x - 6, g1, pipeW + 12, 16, 6); g.fill();
+    }
+    drawBird(bx, this.y, bw, climbing ? ((now / 70 | 0) % 2 ? -40 : 30) : 0, this.state === "dead" ? "#ff4d4d" : "#ffffff");
+    text(this.score, W / 2, 72, 64, C("text"), 700);
+    g.textAlign = "right"; g.font = "18px -apple-system, sans-serif"; g.fillStyle = C("muted"); g.fillText("best " + this.best, W - 30, 60);
+    if (this.state === "wait") {
+      drawFace(W / 2, top + fh / 2 - 20, Math.min(320, W * 0.3), "#ffffff", { alpha: 0.12 });
+      text((pitchSide ? "right" : "left") + " hand (pitch hand) over the sensor", W / 2, top + fh / 2 + 60, 20, C("muted"), 400);
+    }
+    if (this.state === "dead") {
+      text(this.newBest && this.score > 0 ? "NEW BEST!" : "CRASH", W / 2, top + fh / 2 - 10, 34, C("text"));
+      text("hand away and back, or Space", W / 2, top + fh / 2 + 26, 18, C("muted"), 400);
+    }
+  },
+};
+
+// ---------- hand duel ----------
+const duel = {
+  name: "Hand duel", key: "duel", keys: "Space: new game", sings: false, UP: 0.55, DOWN: 0.3, WIN: 5,
+  reset() { this.score = [0, 0]; this.state = "ready"; this.since = 0; this.bestReact = 0; },
+  action() { if (this.state === "over") this.reset(); },
+  point(w, early, now) {
+    this.winner = w; this.early = early; this.react = early ? 0 : now - this.goAt; this.score[w]++;
+    if (!early && this.react > 0 && (!this.bestReact || this.react < this.bestReact)) this.bestReact = this.react;
+    this.state = this.score[w] >= this.WIN ? "over" : "result"; this.since = now; if (early) blip(160, 300); else tur(w === 0 ? 64 : 71, 900);
+    if (this.state === "over") hsUI.submit("duel", this.bestReact || 0);
+  },
+  frame(now, dt, W, H) {
+    const up = [0, 1].map(s => there[s] && hand[s] > this.UP), down = [0, 1].map(s => there[s] && hand[s] < this.DOWN);
+    if (this.state === "ready") {
+      if (up[0] && up[1]) { this.since = this.since || now; if (now - this.since > 800) { this.state = "wait"; this.goAt = now + 1500 + Math.random() * 3000; } }
+      else this.since = 0;
+    } else if (this.state === "wait") {
+      for (let s = 0; s < 2; s++) if (down[s] && this.state === "wait") this.point(1 - s, true, now);
+      if (this.state === "wait" && !(there[0] && there[1])) { this.state = "ready"; this.since = 0; }
+      if (this.state === "wait" && now >= this.goAt) { this.state = "go"; tur(52, 1200); }
+    } else if (this.state === "go") {
+      if (down[0] !== down[1]) this.point(down[0] ? 0 : 1, false, now);
+      else if (down[0] && down[1]) this.point(hand[0] < hand[1] ? 0 : 1, false, now);
+    } else if (this.state === "result" && now - this.since > 2200) { this.state = "ready"; this.since = 0; }
+    if (this.state === "go") { g.fillStyle = "#0a3a1a"; g.fillRect(0, 0, W, H); }
+    const col = s => s === pitchSide ? C("cyan") : C("amber");
+    for (let s = 0; s < 2; s++) {
+      text(this.score[s], s === 0 ? W / 6 : W * 5 / 6, 90, 72, col(s), 700);
+      const x = s === 0 ? 40 : W - 58, t = 130, h = H - 220;
+      g.fillStyle = "#16212c"; g.beginPath(); g.roundRect(x, t, 18, h, 9); g.fill();
+      g.fillStyle = C("line"); g.fillRect(x - 8, t + (1 - this.UP) * (h - 18) + 8, 34, 2);
+      if (there[s]) { g.fillStyle = col(s); g.beginPath(); g.roundRect(x, t + (1 - hand[s]) * (h - 18), 18, 18, 9); g.fill(); }
+    }
+    {  // the logo face: blinks while waiting, green on GO, looks at the winner
+      const blink = this.state === "wait" && Math.floor(now / 400) % 3 === 0;
+      const done = this.state === "result" || this.state === "over";
+      const uc = this.state === "go" ? C("green") : done ? col(this.winner) : "#ffffff";
+      if (!blink) drawFace(W / 2, H / 2 - 130, Math.min(300, W * 0.28), uc, { look: done ? (this.winner === 0 ? -60 : 60) : 0 });
+    }
+    const big = { ready: "READY?", wait: "WAIT …", go: "GO!" }[this.state] ||
+      `${this.winner === 0 ? "LEFT" : "RIGHT"} ${this.state === "over" ? "WINS!" : "+1"}`;
+    text(big, W / 2, H / 2, this.state === "go" ? 160 : 80, this.state === "result" || this.state === "over" ? col(this.winner) : C("text"), 800);
+    const small = this.state === "ready" ? "both hands high over the sensors" : this.state === "wait" ? "pull down on green" :
+      this.state === "go" ? "" : this.early ? `${this.winner === 0 ? "right" : "left"} moved too early` : `${Math.round(this.react)} ms`;
+    text(small, W / 2, H / 2 + 50, 24, C("muted"), 400);
+    if (this.state === "over") text("Space: new game", W / 2, H / 2 + 86, 18, C("muted"), 400);
+  },
+};
+
+// ---------- snow noise for Ski (WebAudio) ----------
+let snow = null;
+function snowSet(level, bright) {
+  ac = ac || new AudioContext();
+  if (!snow) {
+    const buf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    const src = ac.createBufferSource(); src.buffer = buf; src.loop = true;
+    const f = ac.createBiquadFilter(); f.type = "lowpass";
+    const v = ac.createGain(); v.gain.value = 0;
+    src.connect(f).connect(v).connect(ac.destination); src.start();
+    snow = { f, v };
+  }
+  snow.v.gain.setTargetAtTime(level, ac.currentTime, 0.05);
+  snow.f.frequency.setTargetAtTime(300 + bright * 5000, ac.currentTime, 0.05);
+}
+
+// ---------- Ski (after SkiFree, Windows 1991) ----------
+// Pitch hand steers (higher = right), the other hand is the speed (closer = faster). From 2000 m: the yeti.
+const ski = {
+  name: "Ski (beware the yeti)", key: "ski", keys: "Space: start / again", sings: false, YETI_AT: 2000,
+  reset() { this.state = "wait"; this.objs = []; this.x = innerWidth / 2; this.speed = 0; this.dist = 0; this.spawn = 0; this.gates = 0; this.sign = 0;
+            this.yeti = null; this.jumpUntil = 0; this.pulse = 0; this.best = this.best ?? loadNum("turemin-ski"); },
+  action() { if (this.state === "eaten") this.reset(); else if (this.state === "wait") this.state = "run"; },
+  frame(now, dt, W, H) {
+    const k = Math.max(1, Math.min(W, H) / 400), sy = H * 0.32;  // k: size of everything
+    const sh = pitchSide, vh = 1 - pitchSide;                     // steering hand, speed hand
+    const steer = there[sh] ? Math.max(-1, Math.min(1, (hand[sh] - 0.5) * 2.4)) : 0;
+    const air = now < this.jumpUntil;
+    if (this.state === "wait" && there[sh]) this.state = "run";
+    if (this.state === "crash" && now - this.crashAt > 900) this.state = "run";
+    if (this.state === "run" || (this.state === "crash" && this.yeti)) {
+      const target = this.state === "crash" ? 0 : there[vh] ? (70 + 190 * (1 - hand[vh])) * k : 25 * k;
+      this.speed += (target - this.speed) * Math.min(1, dt * 1.5);
+      if (this.state === "run") this.x = Math.max(10 * k, Math.min(W - 10 * k, this.x + steer * this.speed * 0.8 * dt));
+      const move = this.speed * dt;
+      this.dist += move / (10 * k);
+      for (const o of this.objs) o.y -= move;
+      while (this.objs.length && this.objs[0].y < -40 * k) this.objs.shift();
+      this.spawn += move;
+      const gap = Math.max(16, 42 - this.dist * 0.008) * k * (W / (400 * k)) ** -0.5;
+      if (this.spawn > gap) {
+        this.spawn = 0;
+        const r = Math.random() * 100, kind = r < 58 ? "tree" : r < 78 ? "rock" : r < 92 ? "gate" : "jump";
+        this.objs.push({ x: 20 * k + Math.random() * (W - 40 * k), y: H + 30 * k, kind, done: false });
+      }
+      for (const o of this.objs) {
+        if (this.state !== "run") break;
+        const dx = o.x - this.x, dy = o.y - sy;
+        if (Math.abs(dy) > 8 * k) continue;
+        if (o.kind === "gate" && !o.done && Math.abs(dx) < 14 * k) { o.done = true; this.gates++; this.dist += 20; tur([72, 76, 79, 84, 88][this.gates % 5], 600); }
+        else if (o.kind === "jump" && !o.done && Math.abs(dx) < 10 * k) { o.done = true; this.jumpUntil = now + 900; blip(660, 120); }
+        else if (!air && (o.kind === "tree" || o.kind === "rock") && Math.abs(dx) < (o.kind === "tree" ? 7 : 6) * k) {
+          this.state = "crash"; this.crashAt = now; blip(120, 250);
+        }
+      }
+      if (Math.floor(this.dist / 500) > (this.sign || 0)) {  // every 500 m a Turemin sign beside the slope
+        this.sign = Math.floor(this.dist / 500);
+        this.objs.push({ x: this.x < W / 2 ? W - 60 * k : 60 * k, y: H + 40 * k, kind: "sign", done: false, m: this.sign * 500 });
+        tur(96, 1500);
+      }
+      if (!this.yeti && this.dist >= this.YETI_AT) this.yeti = { x: this.x, y: -40 * k };
+    }
+    if (this.yeti && this.state !== "eaten") {
+      const y = this.yeti;
+      y.y += (272 * k - this.speed) * dt;
+      y.x += Math.max(-120 * k * dt, Math.min(120 * k * dt, this.x - y.x));
+      const d = Math.hypot(y.x - this.x, y.y - sy);
+      if (now >= this.pulse) { blip(70, 60); this.pulse = now + 150 + Math.min(900, d * 4 / k); }
+      if (d < 12 * k) {
+        this.state = "eaten"; this.speed = 0; blip(55, 900); hsUI.submit("ski", this.dist);
+        if (this.dist > this.best) { this.best = Math.floor(this.dist); saveNum("turemin-ski", this.best); }
+      }
+    }
+    snowSet(this.state === "run" ? 0.02 + this.speed / k / 260 * 0.1 : 0, this.speed / k / 260);
+
+    // drawing: white snow
+    g.fillStyle = "#f4f7fa"; g.fillRect(0, 0, W, H);
+    for (const o of this.objs) {
+      g.save(); g.translate(o.x, o.y); g.scale(k, k);
+      if (o.kind === "tree") {
+        g.fillStyle = "#6b3f1d"; g.fillRect(-2, 0, 4, 6);
+        g.fillStyle = "#1f7a3a"; g.beginPath(); g.moveTo(0, -24); g.lineTo(-11, 0); g.lineTo(11, 0); g.fill();
+        g.fillStyle = "#2a9a4a"; g.beginPath(); g.moveTo(0, -30); g.lineTo(-8, -12); g.lineTo(8, -12); g.fill();
+      } else if (o.kind === "rock") { g.fillStyle = "#8a8f96"; g.beginPath(); g.ellipse(0, 0, 8, 5, 0, 0, 7); g.fill(); }
+      else if (o.kind === "gate") {
+        for (const [x, c] of [[-14, o.done ? "#27c26a" : "#e23b3b"], [14, o.done ? "#27c26a" : "#2b5be2"]]) {
+          g.fillStyle = "#444"; g.fillRect(x - 1, -16, 2, 18);
+          g.fillStyle = c; g.beginPath(); g.moveTo(x + 1, -16); g.lineTo(x + 11, -12); g.lineTo(x + 1, -8); g.fill();
+        }
+      } else if (o.kind === "sign") {
+        g.fillStyle = "#6b3f1d"; g.fillRect(-1.5, -10, 3, 16);
+        g.fillStyle = "#1c2733"; g.beginPath(); g.roundRect(-34, -44, 68, 36, 5); g.fill();
+        g.restore(); drawFace(o.x, o.y - 32 * k, 52 * k, "#ffffff"); g.save(); g.translate(o.x, o.y); g.scale(k, k);
+        g.fillStyle = "#1c2733"; g.font = "700 10px -apple-system, sans-serif"; g.textAlign = "center"; g.fillText(o.m + " m", 0, 18);
+      } else { g.fillStyle = "#a9b4c0"; g.beginPath(); g.roundRect(-12, -3, 24, 7, 3); g.fill(); }
+      g.restore();
+    }
+    // skier
+    g.save(); g.translate(this.x, sy); g.scale(k, k);
+    if (air) { g.fillStyle = "rgba(0,0,0,0.12)"; g.beginPath(); g.ellipse(4, 14, 9, 3, 0, 0, 7); g.fill(); g.translate(0, -9); g.scale(1.15, 1.15); }
+    if (this.state === "crash" || this.state === "eaten") {
+      g.rotate(1.3);
+    } else g.rotate(-steer * 0.35);
+    g.strokeStyle = "#222"; g.lineWidth = 2; g.beginPath(); g.moveTo(-7, 9); g.lineTo(7, 9); g.moveTo(-6, 11); g.lineTo(8, 11); g.stroke();
+    g.fillStyle = "#2b5be2"; g.fillRect(-4, -4, 8, 12);
+    g.fillStyle = "#f1c7a0"; g.beginPath(); g.arc(0, -8, 4, 0, 7); g.fill();
+    g.fillStyle = "#e23b3b"; g.fillRect(-4, -13, 8, 4);
+    g.restore();
+    // yeti
+    if (this.yeti) {
+      const y = this.yeti, eat = this.state === "eaten", wave = Math.sin(now / 120) * 6;
+      g.save(); g.translate(y.x, y.y); g.scale(k * 1.6, k * 1.6);
+      g.strokeStyle = "#9aa3ad"; g.lineWidth = 3;
+      g.beginPath(); g.moveTo(-9, -2); g.lineTo(-17, -12 + wave); g.moveTo(9, -2); g.lineTo(17, -12 - wave); g.stroke();
+      g.fillStyle = "#fff"; g.strokeStyle = "#9aa3ad"; g.lineWidth = 1.5; g.beginPath(); g.ellipse(0, 0, 11, 14, 0, 0, 7); g.fill(); g.stroke();
+      g.fillStyle = C("orange"); g.beginPath(); g.arc(-4, -5, 2.4, 0, 7); g.fill(); g.beginPath(); g.arc(4, -5, 2.4, 0, 7); g.fill();  // the logo's eyes
+      g.fillStyle = "#b11"; g.fillRect(-4, 1, 8, eat ? 6 : 2);
+      g.restore();
+    }
+    g.textAlign = "left"; g.font = `700 ${34 * Math.min(k, 1.6)}px -apple-system, sans-serif`; g.fillStyle = "#1c2733";
+    g.fillText(Math.floor(this.dist) + " m", 30, 60);
+    g.textAlign = "right"; g.font = "18px -apple-system, sans-serif"; g.fillStyle = "#7a8794"; g.fillText(`best ${this.best} m · gates ${this.gates}`, W - 30, 50);
+    if (this.state === "wait") {
+      text((pitchSide ? "right" : "left") + " hand (pitch): steer, higher = right", W / 2, H / 2 + 40, 22, "#1c2733", 500);
+      text("other hand: speed, closer = faster", W / 2, H / 2 + 72, 22, "#1c2733", 500);
+    }
+    if (this.yeti && this.yeti.y < 0 && this.state !== "eaten") text("something is coming …", W / 2, 110, 24, "#c22", 600);
+    if (this.state === "eaten") {
+      text("THE YETI GOT YOU", W / 2, H / 2 + 60, 48, "#c22", 800);
+      text(`${Math.floor(this.dist)} m, ${this.gates} gates · Space: again`, W / 2, H / 2 + 100, 20, "#1c2733", 400);
+    }
+  },
+};
+
+// ---------- Rocket (moon landing) ----------
+// Pitch hand = thrust (closer = more) and Turemin plays it: you hear the engine; the other hand turns the rocket.
+const rocket = {
+  name: "Rocket landing", key: "rocket", keys: "Space: launch / again", sings: true, SEGS: 40,
+  reset() { this.level = 1; this.lives = 3; this.score = 0; this.best = this.best ?? loadNum("turemin-rocket"); this.terrain(); this.state = "wait";
+            this.x = innerWidth / 2; this.y = 80; this.a = 0; this.vx = this.vy = 0; this.fuel = 100; this.thrust = 0; },
+  action() { if (this.state === "over") this.reset(); else if (this.state === "wait") this.launch(); },
+  terrain() {
+    const H = innerHeight; let y = H * 0.78; this.ground = [];
+    for (let i = 0; i <= this.SEGS; i++) { y = Math.max(H * 0.58, Math.min(H - 60, y + (Math.random() - 0.5) * H * 0.09)); this.ground.push(y); }
+    const w = Math.max(2, 7 - (this.level >> 1));
+    this.padL = 2 + Math.floor(Math.random() * (this.SEGS - w - 4)); this.padR = this.padL + w;
+    for (let i = this.padL + 1; i <= this.padR; i++) this.ground[i] = this.ground[this.padL];
+  },
+  launch() {
+    this.x = innerWidth / 2 + (Math.random() - 0.5) * 200; this.y = 80; this.vx = (Math.random() - 0.5) * 40; this.vy = 0; this.a = 0;
+    this.fuel = 100; this.wind = (Math.random() - 0.5) * (this.level - 1) * 8; this.state = "fly";
+  },
+  groundAt(x, W) { const f = Math.max(0, Math.min(this.SEGS - 0.001, x / W * this.SEGS)), i = Math.floor(f); return this.ground[i] + (this.ground[i + 1] - this.ground[i]) * (f - i); },
+  frame(now, dt, W, H) {
+    const k = Math.max(1, Math.min(W, H) / 300), th = pitchSide, rh = 1 - pitchSide;
+    const SAFE_VY = 22 * k, SAFE_VX = 14 * k, SAFE_A = 0.26;
+    this.thrust = this.state === "fly" && there[th] && this.fuel > 0 ? Math.max(0, Math.min(1, 1 - hand[th])) : 0;
+    if (this.state === "wait" && there[th]) this.launch();
+    if (this.state === "fly") {
+      if (there[rh]) this.a += (Math.max(-1.2, Math.min(1.2, (hand[rh] - 0.5) * 2.4)) - this.a) * Math.min(1, dt * 6);
+      const acc = this.thrust * 70 * k;
+      this.vx += (Math.sin(this.a) * acc + this.wind * k) * dt; this.vy += (24 * k - Math.cos(this.a) * acc) * dt;
+      this.fuel = Math.max(0, this.fuel - this.thrust * 8 * dt);
+      this.x += this.vx * dt; this.y += this.vy * dt;
+      if (this.x < 10 || this.x > W - 10) { this.x = Math.max(10, Math.min(W - 10, this.x)); this.vx *= -0.5; }
+      if (this.y < 10) { this.y = 10; this.vy = Math.max(0, this.vy); }
+      if (this.y + 11 * k >= this.groundAt(this.x, W)) {
+        const seg = Math.floor(this.x / W * this.SEGS), onPad = seg >= this.padL && seg < this.padR;
+        this.y = this.groundAt(this.x, W) - 11 * k;
+        if (onPad && this.vy < SAFE_VY && Math.abs(this.vx) < SAFE_VX && Math.abs(this.a) < SAFE_A) {
+          this.state = "landed"; this.score += 100 * this.level + Math.floor(this.fuel); blip(1320, 200);
+        } else { this.state = "crashed"; this.lives--; blip(90, 600); }
+        this.at = now;
+      }
+    }
+    if (this.state === "landed" && now - this.at > 2200) { this.level++; this.terrain(); this.launch(); }
+    if (this.state === "crashed" && now - this.at > 1800) {
+      if (this.lives > 0) this.launch();
+      else { this.state = "over"; hsUI.submit("rocket", this.score); if (this.score > this.best) { this.best = this.score; saveNum("turemin-rocket", this.best); } }
+    }
+    // drawing
+    g.fillStyle = "#cfd8e3";
+    for (let i = 0; i < 120; i++) g.fillRect((i * 977) % W, (i * 613) % (H * 0.6), 2, 2);
+    g.fillStyle = "#16212c"; g.beginPath(); g.moveTo(0, H);
+    this.ground.forEach((y, i) => g.lineTo(i * W / this.SEGS, y)); g.lineTo(W, H); g.fill();
+    g.strokeStyle = "#6b7f92"; g.lineWidth = 2; g.beginPath(); this.ground.forEach((y, i) => g.lineTo(i * W / this.SEGS, y)); g.stroke();
+    const padX = this.padL * W / this.SEGS, padY = this.ground[this.padL];
+    g.fillStyle = C("green"); g.fillRect(padX, padY - 3, (this.padR - this.padL) * W / this.SEGS, 6);
+    g.fillStyle = "#6b7f92"; g.fillRect(padX + 3, padY - 46 * k / 1.5, 2, 46 * k / 1.5);           // flag with the logo
+    g.fillStyle = "#ffffff"; g.fillRect(padX + 5, padY - 46 * k / 1.5, 50 * k / 1.5, 26 * k / 1.5);
+    drawFace(padX + 5 + 25 * k / 1.5, padY - 33 * k / 1.5, 38 * k / 1.5, "#05070b");
+    g.save(); g.translate(this.x, this.y); g.rotate(this.a); g.scale(k, k);
+    if (this.state === "crashed" || this.state === "over") {
+      const r = Math.min(60, (now - this.at) * 0.06);
+      if (now - this.at < 1400) for (let i = 0; i < 14; i++) { const a = i * 0.45; g.strokeStyle = i % 2 ? "#ffb24a" : "#ff4d4d"; g.lineWidth = 2;
+        g.beginPath(); g.moveTo(Math.cos(a) * r * 0.4, Math.sin(a) * r * 0.4); g.lineTo(Math.cos(a) * r, Math.sin(a) * r); g.stroke(); }
+    } else {
+      if (this.thrust > 0.02) { const len = 8 + this.thrust * 26 + Math.random() * 5;
+        const fl = g.createLinearGradient(0, 8, 0, 8 + len); fl.addColorStop(0, "#fff3a0"); fl.addColorStop(1, "rgba(255,90,31,0)");
+        g.fillStyle = fl; g.beginPath(); g.moveTo(-5, 8); g.lineTo(5, 8); g.lineTo(0, 8 + len); g.fill(); }
+      g.fillStyle = "#e9eef3"; g.beginPath(); g.moveTo(0, -14); g.lineTo(-7, 8); g.lineTo(7, 8); g.fill();
+      g.strokeStyle = "#e9eef3"; g.lineWidth = 2; g.beginPath(); g.moveTo(-6, 6); g.lineTo(-10, 12); g.moveTo(6, 6); g.lineTo(10, 12); g.stroke();
+      g.fillStyle = C("orange"); g.beginPath(); g.arc(-2.6, 0, 1.6, 0, 7); g.arc(2.6, 0, 1.6, 0, 7); g.fill();  // the logo's dots
+    }
+    g.restore();
+    // HUD
+    g.fillStyle = "#16212c"; g.beginPath(); g.roundRect(30, 30, 200, 12, 6); g.fill();
+    g.fillStyle = this.fuel > 25 ? C("cyan") : "#ff4d4d"; g.beginPath(); g.roundRect(30, 30, Math.max(12, 2 * this.fuel), 12, 6); g.fill();
+    const safe = this.vy < SAFE_VY && Math.abs(this.vx) < SAFE_VX && Math.abs(this.a) < SAFE_A;
+    g.textAlign = "left"; g.font = "600 18px -apple-system, sans-serif"; g.fillStyle = safe ? C("green") : C("amber");
+    g.fillText(`speed ${Math.round(this.vx / k)} / ${Math.round(this.vy / k)}  ·  tilt ${Math.round(this.a * 57)}°`, 30, 68);
+    g.textAlign = "right"; g.fillStyle = C("muted"); g.fillText(`level ${this.level} · ${this.score} points · ships ${Math.max(0, this.lives)} · best ${this.best}`, W - 30, 42);
+    if (this.state === "wait") { text((pitchSide ? "right" : "left") + " hand (pitch) = thrust, closer = more", W / 2, H * 0.35, 24, C("text"), 500);
+                                 text("other hand = turn the rocket", W / 2, H * 0.35 + 34, 24, C("text"), 500); }
+    if (this.state === "landed") { drawFace(W / 2, H * 0.35 - 80, 160, C("green")); text("THE EAGLE HAS LANDED", W / 2, H * 0.35, 40, C("green"), 800); }
+    if (this.state === "over") { drawFace(W / 2, H * 0.35 - 90, 160, "#ffffff"); text("GAME OVER", W / 2, H * 0.35, 56, "#ff4d4d", 800);
+                                 text(`${this.score} points · Space: again`, W / 2, H * 0.35 + 44, 20, C("muted"), 400); }
+  },
+};
+
+// ---------- Space Banditos (after Space Invaders, 1978) ----------
+// The ship is the Turemin face; pitch hand moves it (higher = right), the other hand low (close to its sensor) fires.
+const BSPR = [  // 12 x 8, two frames: sombrero bandito, crab, octopus (same as the device)
+  [[0x0F0, 0x1F8, 0xFFF, 0x36C, 0x3FC, 0x108, 0x204, 0x402], [0x0F0, 0x1F8, 0xFFF, 0x36C, 0x3FC, 0x108, 0x090, 0x108]],
+  [[0x204, 0x108, 0x3FC, 0x6F6, 0xFFF, 0xBFD, 0xA05, 0x198], [0x204, 0xB0D, 0xBFD, 0xEF7, 0xFFF, 0x3FC, 0x204, 0x402]],
+  [[0x0F0, 0x7FE, 0xFFF, 0xE67, 0xFFF, 0x198, 0x36C, 0xC03], [0x0F0, 0x7FE, 0xFFF, 0xE67, 0xFFF, 0x39C, 0x666, 0x30C]]];
+const BUFO = [0x07E0, 0x1FF8, 0x3FFC, 0x6DB6, 0xFFFF, 0x399C, 0x1008];
+function sprite(rows, w, x, y, px, color) {
+  g.fillStyle = color;
+  rows.forEach((r, j) => { for (let i = 0; i < w; i++) if (r & (1 << (w - 1 - i))) g.fillRect(x + i * px, y + j * px, px, px); });
+}
+const banditos = {
+  name: "Space Banditos", key: "banditos", keys: "Space: start / again", sings: false, COLS: 8, ROWS: 5,
+  reset() { this.score = 0; this.lives = 3; this.wave = 1; this.state = "wait"; this.best = this.best ?? loadNum("turemin-banditos");
+            this.shipX = innerWidth / 2; this.wave_(); this.shields_(); },
+  action() { if (this.state === "over") this.reset(); else if (this.state === "wait") this.state = "play"; },
+  wave_() {
+    this.alive = Array.from({ length: this.ROWS }, () => Array(this.COLS).fill(true));
+    this.gx = 0.06; this.gy = 0.12 + Math.min(this.wave - 1, 4) * 0.025; this.dir = 1;  // formation, as parts of W / H
+    this.bombs = []; this.shot = null; this.ufo = null; this.ufoAt = performance.now() + 12000 + Math.random() * 10000;
+    this.stepAt = 0; this.anim = 0; this.note = 0; this.boom = null;
+  },
+  shields_() {
+    this.shields = [0, 1, 2, 3].map(() => Array.from({ length: 7 }, (_, y) => Array.from({ length: 12 }, (_, x) =>
+      !(y >= 4 && x >= 4 && x < 8) && !(y === 0 && (x < 2 || x >= 10)))));
+  },
+  geo(W, H) {
+    const px = Math.max(2, Math.floor(Math.min(W / 160, H / 120)));  // sprite pixel size
+    return { px, cw: 18 * px, ch: 14 * px, shipY: H - 70, shY: H - 70 - 64 * px / 2.4, cell: 2 * px };
+  },
+  shieldHit(x, y, W, H) {
+    const { cell, shY } = this.geo(W, H);
+    for (let s = 0; s < 4; s++) {
+      const sx = (s + 1) * W / 5 - 6 * cell, cx = Math.floor((x - sx) / cell), cy = Math.floor((y - shY) / cell);
+      if (cx < 0 || cx >= 12 || cy < 0 || cy >= 7 || !this.shields[s][cy][cx]) continue;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const yy = cy + dy, xx = cx + dx;
+        if (yy >= 0 && yy < 7 && xx >= 0 && xx < 12 && Math.random() < 0.75) this.shields[s][yy][xx] = false;
+      }
+      this.shields[s][cy][cx] = false;
+      return true;
+    }
+    return false;
+  },
+  frame(now, dt, W, H) {
+    const { px, cw, ch, shipY, shY, cell } = this.geo(W, H), mh = pitchSide, fh = 1 - pitchSide;
+    const gx = this.gx * W, gy = this.gy * H;
+    if (this.state === "wait" && there[mh]) this.state = "play";
+    if (this.state === "play") {
+      if (there[mh]) this.shipX += (40 + hand[mh] * (W - 80) - this.shipX) * Math.min(1, dt * 12);
+      if (there[fh] && hand[fh] < 0.35 && !this.shot && now - (this.fireAt || 0) > 250) {
+        this.shot = { x: this.shipX, y: shipY - 20 }; this.fireAt = now; blip(1200, 25);
+      }
+      if (this.shot) { this.shot.y -= H * 0.9 * dt; if (this.shot.y < 40 || this.shieldHit(this.shot.x, this.shot.y, W, H)) this.shot = null; }
+      let alive = 0, minC = 99, maxC = -1;
+      this.alive.forEach(r => r.forEach((a, c) => { if (a) { alive++; minC = Math.min(minC, c); maxC = Math.max(maxC, c); } }));
+      if (now >= this.stepAt) {
+        this.stepAt = now + 40 + alive * 16 - Math.min(this.wave - 1, 5) * 6; this.anim ^= 1;
+        tur([43, 41, 39, 38][this.note], 150); this.note = (this.note + 1) % 4;
+        const left = gx + minC * cw, right = gx + maxC * cw + 12 * px, step = 4 * px / W;
+        if ((this.dir > 0 && right + 4 * px > W - 10) || (this.dir < 0 && left - 4 * px < 10)) { this.gy += 6 * px / H; this.dir = -this.dir; }
+        else this.gx += this.dir * step;
+      }
+      for (let r = 0; r < this.ROWS && this.shot; r++) for (let c = 0; c < this.COLS && this.shot; c++) {
+        if (!this.alive[r][c]) continue;
+        const x = gx + c * cw, y = gy + r * ch;
+        if (this.shot.x >= x && this.shot.x < x + 12 * px && this.shot.y >= y && this.shot.y < y + 8 * px) {
+          this.alive[r][c] = false; this.shot = null; this.score += r === 0 ? 30 : r < 3 ? 20 : 10;
+          this.boom = { x: x + 6 * px, y: y + 4 * px, at: now }; blip(160, 90);
+        }
+      }
+      if (this.bombs.length < 3 && Math.random() < (0.02 + this.wave * 0.004) * dt * 60) {
+        const c = Math.floor(Math.random() * this.COLS);
+        for (let r = this.ROWS - 1; r >= 0; r--) if (this.alive[r][c]) { this.bombs.push({ x: gx + c * cw + 6 * px, y: gy + r * ch + 8 * px }); break; }
+      }
+      this.bombs = this.bombs.filter(b => {
+        b.y += H * (0.3 + this.wave * 0.02) * dt;
+        if (b.y > H || this.shieldHit(b.x, b.y, W, H)) return false;
+        if (b.y > shipY - 14 && Math.abs(b.x - this.shipX) < 34) {
+          this.lives--; this.state = "hit"; this.at = now; blip(70, 500); return false;
+        }
+        return true;
+      });
+      this.alive.forEach((row, r) => row.forEach((a, c) => {
+        if (!a) return;
+        const y = gy + r * ch + 8 * px;
+        if (y > shY) for (let x = 0; x < 12; x += 2) this.shieldHit(gx + c * cw + x * px, y - 1, W, H);
+        if (y > shipY - 14) { this.lives = 0; this.state = "hit"; this.at = now; blip(55, 900); }
+      }));
+      if (!this.ufo && now >= this.ufoAt) { const d = Math.random() < 0.5 ? 1 : -1; this.ufo = { x: d > 0 ? -60 : W, d, pts: [50, 100, 150, 300][Math.floor(Math.random() * 4)] }; }
+      if (this.ufo) {
+        this.ufo.x += this.ufo.d * W * 0.18 * dt;
+        if (Math.floor(now / 120) % 2 && Math.random() < 0.3) blip(this.ufo.d > 0 ? 600 : 700, 40);
+        if (this.shot && this.shot.x >= this.ufo.x && this.shot.x < this.ufo.x + 16 * px && this.shot.y < 70 + 7 * px) {
+          this.score += this.ufo.pts; this.shot = null; this.ufoHit = { x: this.ufo.x, pts: this.ufo.pts, at: now }; this.ufo = null;
+          this.ufoAt = now + 15000 + Math.random() * 10000; blip(1500, 200);
+        } else if (this.ufo.x < -80 || this.ufo.x > W + 20) { this.ufo = null; this.ufoAt = now + 15000 + Math.random() * 10000; }
+      }
+      if (!alive) { this.state = "clear"; this.at = now; blip(880, 300); }
+    }
+    if (this.state === "hit" && now - this.at > 1300) {
+      this.bombs = [];
+      if (this.lives > 0) this.state = "play";
+      else { this.state = "over"; hsUI.submit("banditos", this.score); if (this.score > this.best) { this.best = this.score; saveNum("turemin-banditos", this.best); } }
+    }
+    if (this.state === "clear" && now - this.at > 1800) { this.wave++; this.wave_(); this.shields_(); this.state = "play"; }
+
+    // drawing
+    const COL = ["#ff5a1f", C("cyan"), C("cyan"), C("green"), C("green")];
+    this.alive.forEach((row, r) => row.forEach((a, c) => {
+      if (a) sprite(BSPR[r === 0 ? 0 : r < 3 ? 1 : 2][this.anim], 12, gx + c * cw, gy + r * ch, px, COL[r]);
+    }));
+    if (this.boom && now - this.boom.at < 200) { g.strokeStyle = "#fff"; g.lineWidth = px;
+      for (let i = 0; i < 8; i++) { const a = i * 0.785; g.beginPath(); g.moveTo(this.boom.x, this.boom.y);
+        g.lineTo(this.boom.x + Math.cos(a) * 8 * px, this.boom.y + Math.sin(a) * 6 * px); g.stroke(); } }
+    if (this.ufo) sprite(BUFO, 16, this.ufo.x, 70, px, "#ff4d4d");
+    if (this.ufoHit && now - this.ufoHit.at < 900) text(this.ufoHit.pts, this.ufoHit.x + 8 * px, 70 + 7 * px, 20, "#ff4d4d", 700);
+    g.fillStyle = "#4fd28a";
+    this.shields.forEach((sh, s) => sh.forEach((row, y) => row.forEach((on, x) => {
+      if (on) g.fillRect((s + 1) * W / 5 - 6 * cell + x * cell, shY + y * cell, cell, cell);
+    })));
+    if (this.shot) { g.fillStyle = "#fff"; g.fillRect(this.shot.x - px / 2, this.shot.y, px, 6 * px); }
+    g.strokeStyle = C("amber"); g.lineWidth = Math.max(2, px * 0.8);
+    for (const b of this.bombs) { const z = Math.floor(now / 80) % 2 ? 1 : -1; g.beginPath(); g.moveTo(b.x, b.y);
+      g.lineTo(b.x + z * 2 * px, b.y + 3 * px); g.lineTo(b.x, b.y + 6 * px); g.stroke(); }
+    const shipCol = this.state === "hit" ? (Math.floor(now / 100) % 2 ? "#ff4d4d" : "#05070b") : "#ffffff";
+    if (this.state !== "over") drawFace(this.shipX, shipY, 72, shipCol, { flap: this.shot ? -30 : 0 });
+    for (let i = 0; i < this.lives - (this.state === "hit" ? 0 : 1); i++) drawFace(150 + i * 46, 34, 34, "#6b7f92", { alpha: 0.8 });  // ships left, next to the score
+    g.textAlign = "left"; g.font = "700 28px -apple-system, sans-serif"; g.fillStyle = C("text"); g.fillText(this.score, 30, 44);
+    g.textAlign = "right"; g.font = "18px -apple-system, sans-serif"; g.fillStyle = C("muted"); g.fillText(`wave ${this.wave} · best ${Math.max(this.best, this.score)}`, W - 30, 40);
+    if (this.state === "wait") {
+      text("SPACE BANDITOS", W / 2, H / 2 - 10, 64, "#ff5a1f", 800);
+      text((pitchSide ? "right" : "left") + " hand (pitch) moves · other hand low = fire", W / 2, H / 2 + 34, 22, C("text"), 500);
+    }
+    if (this.state === "clear") text("¡ADIÓS, BANDITOS!", W / 2, H / 2, 56, C("green"), 800);
+    if (this.state === "over") { text("GAME OVER", W / 2, H / 2 - 10, 64, "#ff4d4d", 800); text(`${this.score} points · Space: again`, W / 2, H / 2 + 30, 20, C("muted"), 400); }
+  },
+};
+
+// ---------- Cold Beer (after Ice Cold Beer, 1983) ----------
+// Each hand lifts one end of the bar (higher = up). The ball, the Turemin face, rolls with the slope; drop it into the
+// blinking numbered hole, any other hole eats it; bar down = next ball. Ten targets, three balls (same as the device).
+const beer = {
+  name: "Cold Beer", key: "beer", keys: "Space: again (after the end)", sings: false, TARGETS: 10,
+  reset() { this.level = 0; this.balls = 3; this.score = 0; this.best = this.best ?? loadNum("turemin-beer");
+            this.L = this.R = null; this.layout = null; this.newBall(); },
+  newBall() { this.state = "load"; this.x = 0.5; this.v = 0; this.spin = 0; this.bonus = 1000 + this.level * 200; },
+  action() { if (this.state === "over" || this.state === "win") this.reset(); },
+  geo(W, H) {
+    const top = 90, bot = H - 40, x0 = 40, x1 = W - 40, r = Math.max(10, Math.min(W, H) * 0.022);
+    return { top, bot, x0, x1, r, hr: r * 1.35 };
+  },
+  holes(W, H) {  // 3 holes per row, one of them the target; positions as parts of the field (kept on resize)
+    if (!this.layout) {
+      this.layout = { holes: [], targets: [] };
+      for (let row = 0; row < this.TARGETS; row++) {
+        const first = this.layout.holes.length;
+        for (let k = 0; k < 3; k++) this.layout.holes.push({ fx: (k + 0.2 + 0.6 * Math.random()) / 3, fy: row / (this.TARGETS - 1), j: Math.random() - 0.5 });
+        this.layout.targets.push(first + Math.floor(Math.random() * 3));
+      }
+    }
+    const { top, bot, x0, x1, r } = this.geo(W, H), lo = bot - 4 * r - 20, hi = top + 3 * r;
+    return this.layout.holes.map(h => ({ x: x0 + 20 + h.fx * (x1 - x0 - 40), y: lo - (lo - hi) * h.fy + h.j * r }));
+  },
+  frame(now, dt, W, H) {
+    const { top, bot, x0, x1, r, hr } = this.geo(W, H), holes = this.holes(W, H), len = x1 - x0;
+    if (this.L === null) this.L = this.R = bot;
+    const k = Math.min(1, dt * 6), maxTilt = (bot - top) * 0.33;
+    if (there[0]) this.L += (bot - hand[0] * (bot - top - 10) - this.L) * k;
+    if (there[1]) this.R += (bot - hand[1] * (bot - top - 10) - this.R) * k;
+    if (this.L - this.R > maxTilt) this.L = this.R + maxTilt;
+    if (this.R - this.L > maxTilt) this.R = this.L + maxTilt;
+    const slope = (this.R - this.L) / len, barY = x => this.L + (x - x0) * slope;
+    let bx = x0 + this.x * len;
+    if (this.state === "load" && barY(bx) > bot - 10) { this.state = "play"; tur(60, 120); }
+    if (this.state === "play") {
+      this.v += 900 * (len / 312) * slope * dt;
+      this.v *= 1 - 0.9 * dt;
+      bx += this.v * dt;
+      this.spin += this.v * dt / r;
+      if (bx < x0 + r) { bx = x0 + r; this.v = -this.v * 0.3; }
+      if (bx > x1 - r) { bx = x1 - r; this.v = -this.v * 0.3; }
+      this.x = (bx - x0) / len;
+      this.bonus = Math.max(0, this.bonus - 40 * dt);
+      const by = barY(bx) - r;
+      const i = holes.findIndex(h => Math.hypot(bx - h.x, by - h.y) < r * 0.7);
+      if (i >= 0) {
+        this.sink = i; this.at = now;
+        if (i === this.layout.targets[this.level]) { this.state = "score"; this.score += 100 * (this.level + 1) + Math.floor(this.bonus); tur([72, 76, 79, 84][this.level % 4], 400); }
+        else { this.state = "sink"; tur(40, 700); }
+      }
+      snowSet(Math.min(0.5, Math.abs(this.v) / len * 0.6), 0.15);
+    } else if (snow) snowSet(0, 0);
+    if ((this.state === "sink" || this.state === "score") && now - this.at > 1300) {
+      if (this.state === "score") { this.level++; if (this.level >= this.TARGETS) this.end("win"); else this.newBall(); }
+      else if (--this.balls <= 0) this.end("over"); else this.newBall();
+    }
+
+    // drawing
+    drawFace(W / 2, (top + bot) / 2, Math.min(W, H) * 0.6, C("text"), { alpha: 0.05 });
+    const blink = Math.floor(now / 250) % 2, done = this.state === "over" || this.state === "win";
+    holes.forEach((h, i) => {
+      const target = !done && i === this.layout.targets[this.level];
+      g.beginPath(); g.arc(h.x, h.y, hr, 0, 2 * Math.PI); g.fillStyle = target ? (blink ? C("amber") : "rgba(255,180,80,.35)") : "rgba(140,160,180,.25)"; g.fill();
+      g.beginPath(); g.arc(h.x, h.y, hr * 0.68, 0, 2 * Math.PI); g.fillStyle = "#000"; g.fill();
+      if (target) text(this.level + 1, h.x, h.y - hr - 8, 16, C("amber"), 700);
+    });
+    g.strokeStyle = C("text"); g.lineWidth = Math.max(5, r * 0.5); g.lineCap = "round";
+    g.beginPath(); g.moveTo(x0, this.L); g.lineTo(x1, this.R); g.stroke();
+    for (const [x, y, on, c] of [[x0, this.L, there[0], C("cyan")], [x1, this.R, there[1], C("amber")]]) {
+      g.beginPath(); g.arc(x, y, r * 0.7, 0, 2 * Math.PI); g.fillStyle = on ? c : C("muted"); g.fill();
+    }
+    const ball = (cx, cy, rr, alpha) => {
+      g.save(); g.globalAlpha = alpha; g.translate(cx, cy);
+      g.beginPath(); g.arc(0, 0, rr, 0, 2 * Math.PI); g.fillStyle = "#1c2027"; g.fill(); g.strokeStyle = "#fff"; g.lineWidth = 1.5; g.stroke();
+      g.rotate(this.spin); drawFace(0, 0, rr * 1.45, "#ffffff"); g.restore();
+    };
+    if (this.state === "play" || this.state === "load") ball(bx, (this.state === "load" ? bot : barY(bx)) - r - 2, r, 1);
+    else if ((this.state === "sink" || this.state === "score") && this.sink != null) {
+      const t = Math.min(1, (now - this.at) / 500), h = holes[this.sink]; ball(h.x, h.y, r * (1 - 0.7 * t), 1 - t);
+    }
+    g.textAlign = "left"; g.font = "700 28px -apple-system, sans-serif"; g.fillStyle = C("text"); g.fillText(this.score, 30, 44);
+    g.textAlign = "right"; g.font = "18px -apple-system, sans-serif"; g.fillStyle = C("muted");
+    g.fillText(`bonus ${Math.floor(this.bonus)} · balls ${this.balls} · best ${Math.max(this.best, this.score)}`, W - 30, 40);
+    const msg = { load: this.level === 0 && this.balls === 3 ? "lower both hands: the bar picks up the ball" : "bar down: next ball",
+                  sink: "WRONG HOLE", score: "CHEERS!", over: "NO BALLS LEFT", win: "ALL TEN! YOU WIN" }[this.state];
+    if (msg) text(msg, W / 2, top - 20, this.state === "load" ? 22 : 40, this.state === "score" || this.state === "win" ? C("amber") : this.state === "sink" || this.state === "over" ? "#ff4d4d" : C("text"), this.state === "load" ? 500 : 800);
+    if (done) text(`${this.score} points · Space: again`, W / 2, top + 14, 20, C("muted"), 400);
+  },
+  end(how) { this.state = how; if (snow) snowSet(0, 0); hsUI.submit("beer", this.score); if (this.score > this.best) { this.best = this.score; saveNum("turemin-beer", this.best); } },
+};
+
+// ---------- three sarcastic games (in the spirit of Undertale), same as on the device (games_sass.ino) ----------
+// A dialogue box that types itself with a blip per letter; hands as everywhere; Space = the knob; keys 1-4 = knobs 1-4.
+const talk = {
+  who: "", text: "", since: 0, shown: 0, voice: 600,
+  say(who, text, voice) { this.who = who; this.text = text; this.since = performance.now(); this.shown = 0; this.voice = voice; },
+  done() { return (performance.now() - this.since) / 28 >= this.text.length; },
+  // typed and read: 1.5 s + 40 ms per letter (max 5 s) after the last letter (= sayRead on the Turemin)
+  read() { const n = this.text.length; return performance.now() - this.since >= n * 28 + Math.min(5000, 1500 + n * 40); },
+  skip() { this.since = -1e9; },
+  draw(W, H) {
+    if (!this.text) return;
+    const bw = Math.min(W - 40, 900), bh = 140, bx = (W - bw) / 2, by = H - bh - 30;
+    g.fillStyle = "#000"; g.fillRect(bx, by, bw, bh); g.strokeStyle = "#fff"; g.lineWidth = 4; g.strokeRect(bx, by, bw, bh);
+    const n = Math.min(this.text.length, Math.floor((performance.now() - this.since) / 28));
+    if (n > this.shown) { if (this.text[n - 1] !== " " && n % 2) blip(this.voice + Math.random() * 60, 14); this.shown = n; }
+    g.textAlign = "left"; g.font = "600 22px ui-monospace, Menlo, monospace"; g.fillStyle = "#ff5a1f"; g.fillText(this.who, bx + 20, by + 34);
+    g.font = "22px ui-monospace, Menlo, monospace"; g.fillStyle = "#fff";
+    let line = "", y = by + 66;
+    for (const w of this.text.slice(0, n).split(" ")) {
+      const t = line ? line + " " + w : w;
+      if (line && g.measureText(t).width > bw - 40) { g.fillText(line, bx + 20, y); y += 28; line = w; } else line = t;
+    }
+    if (line) g.fillText(line, bx + 20, y);
+  },
+};
+const modSide = () => 1 - pitchSide;
+const pick = a => a[Math.floor(Math.random() * a.length)];
+
+// ----- Tick, the offended metronome -----
+const tick = {
+  name: "Tick (the metronome)", key: "tick", keys: "mod hand down = beat · pitch hand = heart · Space: next / again", sings: false,
+  INTRO: ["I am Tick. I keep time. You... will try.",
+          "Hold your MOD hand high. On every click: bring it DOWN to the sensor, then up again. Like hitting a drum.",
+          "Your PITCH hand moves the red heart in the box. Later I throw notes. Dodge them. Practice first. Eight clicks."],
+  PHASES: ["Let's begin. 90 BPM. Even you can do 90.", "Faster. Because I can.", "Watch my pendulum. Trust me.",
+           "I have feelings too. They are called 140 BPM.", "...or you could just... stop. Put your hands away. I won't tell."],
+  OFF: ["Impressively consistent. Consistently wrong.", "Was that a beat or a sneeze?", "I'm a metronome. You had ONE job.", "Bold choice. Wrong, but bold."],
+  reset() { this.state = "intro"; this.intro = 0; this.hp = 5; this.tickHp = 100; this.combo = 0; this.score = 0; this.bpm = 90; this.heart = 0.5; this.armed = true;
+            this.notes = []; this.judge = ""; this.lie = 0; this.lastMod = hand[modSide()]; talk.say("TICK", this.INTRO[0], 520); },
+  phase(ph, now) { this.ph = ph; this.bpm = [90, 110, 110, 140, 100][Math.min(ph, 4)]; this.lie = ph === 2 ? 30000 / this.bpm : 0;
+                   this.t0 = now; this.lastBeat = -1; this.silent = 0; talk.say("TICK", this.PHASES[Math.min(ph, 4)], 520); if (ph === 4) this.state = "ask"; },
+  action() {
+    if (this.state === "intro") {
+      if (!talk.done()) return talk.skip();
+      if (++this.intro < 3) talk.say("TICK", this.INTRO[this.intro], 520);
+      else { this.state = "practice"; this.bpm = 80; this.t0 = performance.now(); this.lastBeat = -1; this.good = 0; this.ph = 0;
+             talk.say("TICK", "Practice. Watch the arrow. DOWN on the click.", 520); }
+    }
+    else if (["dead", "broken", "spared"].includes(this.state)) this.reset();
+  },
+  frame(now, dt, W, H) {
+    const box = { w: Math.min(420, W * 0.4), h: 170 }, bx = (W - box.w) / 2, by = H * 0.38, practice = this.state === "practice";
+    const playing = this.state === "play" || this.state === "ask" || practice;
+    if (this.state === "intro" && talk.done() && now - talk.since > talk.text.length * 28 + 2500) this.action();  // goes on by itself
+    const beatMs = 60000 / this.bpm, ps = pitchSide, ms = modSide();
+    if (there[ps]) this.heart += (hand[ps] - this.heart) * Math.min(1, dt * 10);
+    if (playing) {
+      const beat = Math.floor((now - this.t0) / beatMs);
+      if (beat !== this.lastBeat) {
+        this.lastBeat = beat; blip(beat % 4 === 0 ? 2000 : 1400, 15);
+        for (let i = 0; i < (practice ? 0 : this.ph >= 3 ? 2 : 1); i++) this.notes.push({ x: bx + 20 + Math.random() * (box.w - 40), y: by + 6, vy: (38 + this.ph * 14) * box.h / 70 });
+        this.silent = !there[0] && !there[1] ? this.silent + 1 : 0;
+        if (this.state === "ask" && this.silent >= 6) { this.state = "spared"; this.score += 1500; hsUI.submit("tick", this.score); talk.say("TICK", "...silence. My greatest enemy. And yet... it's nice. Thank you. Go. Before I start counting again.", 520); }
+        if (beat > 0 && beat % 16 === 0 && this.state === "play") this.phase(this.ph + 1, now);
+        this.noMod = !there[ms] ? (this.noMod || 0) + 1 : 0;
+        if (this.noMod === 6 && talk.done()) talk.say("TICK", "Your OTHER hand. The one over the other sensor. Hello? Down on the click!", 520);
+        if (practice && beat >= 8) {
+          this.state = "play"; this.phase(0, now);
+          talk.say("TICK", `${this.good} of 8. ${this.good >= 6 ? "Suspiciously good." : this.good >= 3 ? "Adequate. Barely." : "Did you even try?"} Now for real: 90 BPM. Dodge my notes.`, 520);
+        }
+      }
+      const h = hand[ms];
+      if (h !== this.lastMod) {  // a new reading of the mod hand
+        this.lastMod = h;
+        if (h > 0.45) this.armed = true;
+        else if (h < 0.3 && this.armed && there[ms]) {
+          this.armed = false;
+          const t = now - this.t0 - 60, err = t - Math.round(t / beatMs) * beatMs, e = Math.abs(Math.round(err));
+          if (e < 90) { this.judge = "PERFECT"; if (!practice) { this.tickHp -= 4; this.score += 100 + 10 * this.combo; } this.combo++; this.good = (this.good || 0) + 1; }
+          else if (e < 170) { this.judge = "OK"; if (!practice) { this.tickHp -= 2; this.score += 50 + 5 * this.combo; } this.combo++; this.good = (this.good || 0) + 1; }
+          else { this.judge = `${e} ms ${err > 0 ? "LATE" : "EARLY"}`; this.combo = 0;
+                 if (!practice && talk.done() && Math.random() < 0.33) talk.say("TICK", `${e} ms ${err > 0 ? "late" : "early"}. ${pick(this.OFF)}`, 520); }
+          if (this.combo === 8 && talk.done()) talk.say("TICK", "Okay, show-off. Eight in a row. I'm not impressed. I'm a little impressed.", 520);
+          this.judgeAt = now;
+          if (this.tickHp <= 0) { this.state = "broken"; this.score += 1000; hsUI.submit("tick", this.score); talk.say("TICK", "You... kept time. Without me. I'm... unnecessary now. *tick*... *tick*......", 420); }
+        }
+      }
+      const hx = bx + 14 + this.heart * (box.w - 28), hy = by + box.h - 24;
+      this.notes = this.notes.filter(n => {
+        n.y += n.vy * dt;
+        if (n.y > by + box.h) return false;
+        if (Math.abs(n.x - hx) < 16 && Math.abs(n.y - hy) < 16 && !(now - (this.hurt || 0) < 1000)) {
+          this.hurt = now; blip(160, 160);
+          if (--this.hp <= 0) { this.state = "dead"; hsUI.submit("tick", this.score); talk.say("TICK", "You died. Out of rhythm. As usual. Space to try again. I'll wait. I always wait. It's literally all I do.", 520); }
+          return false;
+        }
+        return true;
+      });
+    }
+    // drawing
+    const tx = W / 2, ty = 40, th = H * 0.28;
+    g.fillStyle = "#444"; g.strokeStyle = "#fff"; g.lineWidth = 3;
+    g.beginPath(); g.moveTo(tx, ty); g.lineTo(tx - th * 0.4, ty + th); g.lineTo(tx + th * 0.4, ty + th); g.closePath(); g.fill(); g.stroke();
+    let sw = playing ? Math.sin(((now - this.t0 + this.lie) / beatMs % 2) * Math.PI) * 0.6 : 0;
+    if (this.state === "broken") sw = 1.2;
+    g.strokeStyle = "#ccc"; g.lineWidth = 4; g.beginPath(); g.moveTo(tx, ty + th * 0.95); g.lineTo(tx + Math.sin(sw) * th * 0.8, ty + th * 0.95 - Math.cos(sw) * th * 0.8); g.stroke();
+    const mad = this.combo === 0 && now - (this.judgeAt || 0) < 600 && this.judge && !["PERFECT", "OK"].includes(this.judge);
+    g.fillStyle = "#222"; g.fillRect(tx - th * 0.2, ty + th * 0.5, th * 0.4, th * 0.3);
+    drawFace(tx, ty + th * 0.62, th * 0.3, "#fff");
+    if (mad) { g.fillStyle = "#222"; g.fillRect(tx - th * 0.12, ty + th * 0.6, th * 0.24, th * 0.15); g.strokeStyle = "#fff"; g.lineWidth = 4; g.beginPath(); g.arc(tx, ty + th * 0.76, th * 0.06, Math.PI * 1.15, Math.PI * 1.85); g.stroke(); }
+    g.strokeStyle = "#fff"; g.lineWidth = 4; g.strokeRect(bx, by, box.w, box.h);
+    if (playing) {
+      g.fillStyle = "#fff";
+      for (const n of this.notes) { g.beginPath(); g.arc(n.x, n.y, 7, 0, 7); g.fill(); g.fillRect(n.x + 5, n.y - 22, 3, 22); }
+      const hx = bx + 14 + this.heart * (box.w - 28), hy = by + box.h - 24;
+      if (!(now - (this.hurt || 0) < 1000 && Math.floor(now / 100) % 2)) { g.fillStyle = "#f00"; g.font = "28px sans-serif"; g.textAlign = "center"; g.fillText("❤", hx, hy + 10); }
+    }
+    if (playing) {  // the cue: a big arrow on the mod hand's side, green on every click
+      const phb = ((now - this.t0) / beatMs) % 1, ax = ms === 1 ? W - 110 : 110, ay = by + 20;
+      g.fillStyle = phb < 0.2 ? "#2f2" : "#444";
+      g.fillRect(ax - 14, ay - 50, 28, 50); g.beginPath(); g.moveTo(ax - 40, ay); g.lineTo(ax + 40, ay); g.lineTo(ax, ay + 50); g.closePath(); g.fill();
+      text("MOD HAND", ax, ay + 84, 18, "#ccc", 700); text("DOWN ON THE CLICK", ax, ay + 108, 16, "#ccc", 500);
+      text("pitch hand moves the heart", W / 2, by + box.h + 26, 16, "#ccc", 500);
+    }
+    g.textAlign = "left"; g.font = "600 22px ui-monospace, Menlo, monospace"; g.fillStyle = "#fff";
+    g.fillText(`HP ${Math.max(0, this.hp)}/5`, 30, 44); g.fillText(practice ? `PRACTICE ${Math.max(0, this.lastBeat)}/8` : `${this.bpm} BPM`, 30, 74);
+    g.textAlign = "right"; g.fillText(`TICK ${Math.max(0, this.tickHp)}%`, W - 30, 44);
+    if (this.judge && now - this.judgeAt < 700) { g.fillStyle = this.judge === "PERFECT" ? "#0f0" : this.judge === "OK" ? "#ff0" : "#f33"; g.fillText(this.judge, W - 30, 74); }
+    talk.draw(W, H);
+  },
+};
+
+// ----- Do Not Touch: the Turemin does not want to be played -----
+const touch = {
+  name: "Do Not Touch", key: "touch", keys: "1 – 4: compliment, apologise, bribe, ignore · Space: again", sings: false,
+  ACTS: ["COMPLIMENT", "APOLOGISE", "BRIBE", "IGNORE"], SONG: [64, 64, 65, 67, 67, 65, 64, 62, 60, 60, 62, 64, 64, 62, 62],
+  reset() { this.state = "play"; this.annoy = 20; this.trust = 0; this.compl = 0; this.bribes = 0; this.ignoreAt = 0; this.sel = 0; this.noteAt = 0;
+            this.nextError = performance.now() + 20000 + Math.random() * 15000; this.lastH = -1; this.start = performance.now();
+            talk.say("TUREMIN", "Oh. You again. Please don't touch me. I'm an instrument, not a petting zoo.", 760); },
+  act(a) {
+    if (this.state !== "play") return;
+    this.sel = a; const T = t => talk.say("TUREMIN", t, 760);
+    if (a === 0) { this.compl++; if (this.compl <= 2) { this.trust += 15; T(this.compl === 1 ? "...thanks. I guess. Nobody ever compliments the instrument." : "Twice? Stop it. (don't stop)"); } else { this.trust -= 10; T("You said that already. Suspicious. Very suspicious."); } }
+    else if (a === 1) { if (this.annoy > 50) { this.annoy -= 40; this.trust += 10; T("Apology accepted. Provisionally. Pending review."); } else { this.trust -= 5; T("Apologise? For what? What did you do? Now I'm worried."); } }
+    else if (a === 2) { this.bribes++; if (this.bribes === 1) { this.trust += 20; T("With what? You have no money. ...is that a pizza? Fine. I'm listening."); } else { this.trust -= 10; T("The pizza was a lie. I know that now. I trusted you."); } }
+    else { this.ignoreAt = performance.now(); T("..."); }
+    this.trust = Math.max(0, Math.min(100, this.trust)); this.annoy = Math.max(0, Math.min(100, this.annoy));
+  },
+  action() { if (this.state === "done") this.reset(); else this.act(this.sel); },
+  knob(n) { if (n >= 1 && n <= 4) this.act(n - 1); },
+  frame(now, dt, W, H) {
+    const handIn = there[0] || there[1], near = handIn ? 1 - Math.min(there[0] ? hand[0] : 1, there[1] ? hand[1] : 1) : 0, T = t => talk.say("TUREMIN", t, 760);
+    if (this.state === "play") {
+      this.annoy = Math.max(0, Math.min(100, this.annoy + (handIn ? (near > 0.6 ? 22 : 6) : -5) * dt));
+      const ph = hand[pitchSide];
+      if (there[pitchSide] && now - this.noteAt > 260 && ph !== this.lastH) {
+        this.noteAt = now; this.lastH = ph;
+        let note = 48 + Math.floor(ph * 24); if (this.annoy > 50) note += Math.random() < 0.5 ? 6 : -1;
+        tur(note, 240);
+        if (near > 0.7 && talk.done() && Math.random() < 0.25) T(Math.random() < 0.5 ? "Personal space. Ever heard of it?" : "Your hand is so close I can read your palm. Bad news.");
+      }
+      if (this.ignoreAt) {
+        if (handIn) { this.ignoreAt = 0; this.trust = Math.max(0, this.trust - 5); T("You can't even ignore me properly."); }
+        else if (now - this.ignoreAt > 6000) { this.ignoreAt = 0; this.trust += 25; T("...hello? I was kidding. Come back. Not too close."); }
+      }
+      if (this.annoy >= 100) { this.state = "sulk"; this.at = now; this.trust = Math.max(0, this.trust - 20); T("That's it. I'm going to sleep. Wake me when you've learned manners."); }
+      if (now > this.nextError && talk.done()) { this.state = "error"; this.at = now; }
+      if (this.trust >= 100) { this.state = "song"; this.at = now; hsUI.submit("touch", (now - this.start) / 1000); this.songIdx = -1; T("Fine. ONE song. Hands off. Don't tell anyone I did this."); }
+    } else if (this.state === "sulk" && now - this.at > 6000) { this.state = "play"; this.annoy = 60; }
+    else if (this.state === "error" && now - this.at > 4500) { this.state = "play"; this.nextError = now + 25000 + Math.random() * 20000; T("Update failed. I'm exactly as patient as before. Which is: not."); }
+    else if (this.state === "song" && now - this.at > 2500) {
+      const idx = Math.floor((now - this.at - 2500) / 420);
+      if (idx !== this.songIdx && idx < this.SONG.length) { this.songIdx = idx; tur(this.SONG[idx], 380); }
+      if (idx >= this.SONG.length + 2) { this.state = "done"; T("There. Happy? ...that was nice. Go away now. (Space to start over.)"); }
+    }
+    // drawing
+    if (this.state === "error") {
+      const t = (now - this.at) / 4500, p = Math.max(0, t < 0.5 ? t * 0.06 : 0.03 - (t - 0.5) * 0.05);
+      text("INSTALLING PATIENCE...", W / 2, H * 0.35, 34, "#fff", 700);
+      g.strokeStyle = "#fff"; g.lineWidth = 3; g.strokeRect(W * 0.2, H * 0.4, W * 0.6, 30); g.fillStyle = "#0f0"; g.fillRect(W * 0.2 + 4, H * 0.4 + 4, (W * 0.6 - 8) * p, 22);
+      text(Math.round(p * 100) + " %", W / 2, H * 0.4 + 70, 24, "#fff", 500);
+      return;
+    }
+    const cx = W / 2, cy = H * 0.3, fw = Math.min(W * 0.45, 420), sleep = this.state === "sulk";
+    const look = handIn ? near * 60 * (Math.floor(now / 1500) % 2 ? 1 : -1) : 0;
+    if (sleep) { text("z z z", cx + fw * 0.45, cy - fw * 0.15, 30, "#888", 500); g.strokeStyle = "#555"; g.lineWidth = 8; for (const s of [-1, 1]) { g.beginPath(); g.moveTo(cx + s * fw * 0.42 - 25, cy - fw * 0.1); g.lineTo(cx + s * fw * 0.42 + 25, cy - fw * 0.1); g.stroke(); } }
+    else if (this.annoy > 60) {  // frown
+      g.fillStyle = "#ff5a1f"; for (const s of [-1, 1]) { g.beginPath(); g.arc(cx + s * fw * 0.42 + look, cy - fw * 0.12, fw * 0.075, 0, 7); g.fill(); }
+      g.strokeStyle = "#fff"; g.lineWidth = fw * 0.1; g.beginPath(); g.arc(cx, cy + fw * 0.32, fw * 0.22, Math.PI * 1.15, Math.PI * 1.85); g.stroke();
+    } else drawFace(cx, cy, fw, "#fff", { look });
+    const bar = (x, label, v, col) => { text(label, x, 40, 18, "#fff", 600); g.strokeStyle = "#fff"; g.lineWidth = 2; g.strokeRect(x - 100, 50, 200, 14); g.fillStyle = col; g.fillRect(x - 98, 52, 196 * v / 100, 10); };
+    bar(W * 0.25, "ANNOYED", this.annoy, "#f22"); bar(W * 0.75, "TRUST", this.trust, "#2d2");
+    const aw = Math.min(220, (W - 80) / 4);
+    this.ACTS.forEach((a, i) => {
+      const x = W / 2 + (i - 2) * aw + 6, y = H * 0.56, sel = i === this.sel;
+      g.strokeStyle = sel ? "#ff0" : "#ff5a1f"; g.lineWidth = 3; g.strokeRect(x, y, aw - 12, 46);
+      text(`${i + 1} ${a}`, x + (aw - 12) / 2, y + 30, 18, sel ? "#ff0" : "#ff5a1f", 700);
+    });
+    talk.draw(W, H);
+  },
+};
+
+// ----- Form 27b/Hand: the clerk -----
+const form = {
+  name: "Form 27b", key: "form", keys: "pitch hand = queue / letter / age · other hand low or Space = confirm", sings: false, ABC: "QXZJKVBPYGFWMUCLDRHSNIOATE",
+  visits: 0,
+  reset() { this.state = "queue"; this.number = 47 + this.visits * 65; this.serving = this.number - 8; this.name = ""; this.ageTry = 0; this.stampTry = 0;
+            this.start = this.at = performance.now(); this.confirmAt = 0; this.hist = []; this.inQueue = false; this.seen = 0;
+            talk.say("CLERK", this.visits ? "Welcome back. Take a number. Keep your hand over the sensor: that is the queue." :
+                     "Form 27b/Hand. Take a number. Keep your hand over the sensor: that is the queue. Do not leave the queue.", 300); },
+  letter() { return this.ABC[Math.max(0, Math.min(25, Math.floor(hand[pitchSide] * 26)))]; },
+  age() { return Math.round(hand[pitchSide] * 120); },
+  action() { if (this.state === "done") { this.visits++; this.reset(); } else this.confirm(); },
+  confirm() {
+    const C_ = t => talk.say("CLERK", t, 300);
+    if (!talk.read()) return;
+    if (this.state === "name") { this.name += this.letter(); blip(900, 30);
+      if (this.name.length === 3) { C_(`"${this.name}". That's not a name. That's a sound. Accepted. Next field: AGE.`); this.state = "age"; } }
+    else if (this.state === "age") { this.ageTry++; const a = this.age();
+      if (this.ageTry === 1) C_("Rejected. Age must be between 18 and 17. Try again.");
+      else if (this.ageTry === 2) C_(`${a}? Nobody is ${a}. I checked. Again.`);
+      else { C_("Fine. Exception granted. That requires form 27c, which I have filled in for you. Now the STAMP: both hands, perfectly still."); this.state = "stamp"; this.hist = []; } }
+    this.at = performance.now();
+  },
+  frame(now, dt, W, H) {
+    const ps = pitchSide, ms = 1 - ps, C_ = t => talk.say("CLERK", t, 300);
+    if (there[ps]) this.seen = now;
+    if (this.state === "queue" && talk.read()) {  // nothing happens while the clerk still talks (or you still read)
+      if (!this.inQueue) { if (there[ps]) { this.inQueue = true; this.at = now; } }  // the queue starts with the hand
+      else if (now - this.seen > 1000) { this.number += 10; this.inQueue = false; this.at = now; C_("You left the queue. New number. Behind everyone. Again. Hand back over the sensor."); }
+      else if (there[ps] && now - this.at > 1500) { this.at = now; this.serving++; blip(1200, 40);
+        if (this.serving >= this.number) { this.state = "name"; C_("Next! ...Name. Three letters. Move your hand to pick, lower the other hand or press Space to confirm."); } }
+    }
+    if ((this.state === "name" || this.state === "age") && there[ms] && hand[ms] < 0.25) {
+      if (!this.confirmAt) this.confirmAt = now; else if (now - this.confirmAt > 800) { this.confirm(); this.confirmAt = 0; }
+    } else this.confirmAt = 0;
+    if (this.state === "stamp") {
+      if (there[0] && there[1]) {
+        this.hist.push([hand[0], hand[1], now]);
+        this.hist = this.hist.filter(h => now - h[2] < 1500);
+        if (now - this.hist[0][2] > 1400) {
+          const spread = Math.max(...[0, 1].map(s => Math.max(...this.hist.map(h => h[s])) - Math.min(...this.hist.map(h => h[s]))));
+          if (spread < 0.02 + this.stampTry * 0.02) { this.state = "done"; hsUI.submit("form", (now - this.start) / 1000); C_(`APPROVED. Your request will be processed in 3-5 working days. Time spent: ${Math.round((now - this.start) / 1000)} s. Next!`); tur(55, 600); }
+          else if (talk.read()) { this.stampTry++; C_(`You moved. ${(spread * 360).toFixed(1)} mm. I saw that. Again.`); }
+          this.hist = [];
+        }
+      } else this.hist = [];
+    }
+    // drawing
+    const fx = W * 0.45, fy = 40, fw = Math.min(W * 0.5, 520);
+    const cx = W * 0.22, cy = H * 0.22, k = Math.min(W, H) / 500;
+    g.strokeStyle = "#fff"; g.lineWidth = 4;
+    g.strokeRect(cx - 80 * k, cy - 25 * k, 60 * k, 50 * k); g.strokeRect(cx + 20 * k, cy - 25 * k, 60 * k, 50 * k);
+    g.beginPath(); g.moveTo(cx - 20 * k, cy - 5 * k); g.lineTo(cx + 20 * k, cy - 5 * k); g.moveTo(cx - 30 * k, cy + 70 * k); g.lineTo(cx + 30 * k, cy + 70 * k); g.stroke();
+    g.fillStyle = "#ff5a1f"; for (const s of [-1, 1]) { g.beginPath(); g.arc(cx + s * 50 * k, cy, 11 * k, 0, 7); g.fill(); }
+    g.strokeStyle = "#888"; g.lineWidth = 2; g.strokeRect(fx, fy, fw, H * 0.5);
+    const row = (t, i, on) => { g.textAlign = "left"; g.font = "600 22px ui-monospace, Menlo, monospace"; g.fillStyle = on ? "#ff0" : "#888"; g.fillText(t, fx + 20, fy + 44 + i * 40); };
+    row("FORM 27b/HAND", 0, true);
+    row(`Your number: ${this.number}`, 1, this.state === "queue"); row(`Now serving: ${this.serving}`, 2, this.state === "queue");
+    row(`Name: ${this.name}${this.state === "name" ? this.letter() : ""}`, 3, this.state === "name");
+    row(`Age: ${this.state === "age" ? this.age() : this.ageTry >= 3 ? "(27c)" : ""}`, 4, this.state === "age");
+    row(this.state === "stamp" ? "Stamp: hold both hands still" : "Stamp:", 5, this.state === "stamp");
+    if (this.confirmAt) { g.fillStyle = "#0f0"; g.fillRect(fx + 20, fy + H * 0.5 - 20, (fw - 40) * Math.min(1, (now - this.confirmAt) / 800), 6); }
+    if (this.state === "done") { g.save(); g.translate(fx + fw / 2, fy + H * 0.25); g.rotate(-0.15); g.strokeStyle = "#e22"; g.lineWidth = 6; g.strokeRect(-150, -40, 300, 80); text("APPROVED", 0, 16, 48, "#e22", 900); g.restore(); }
+    talk.draw(W, H);
+  },
+};
+
+// ---------- the Alles1 party mode is not part of this build ----------
+const PORTALS = [["-", "#000", "#333", "#f0f0f0", "#888", "#ff7a3d", "#ffb03d"]];
+let alles1 = false, portal = 0, notePlayed = -1, scMode = 0;
+function applyPortal() {}
+function drawCostume() {}
+const runner = null, police = null, disco = null, diva = null, mandala = null, scanner = null;
+
+// ---------- highscores, shared with the Turemin (hiscore.ino): ten per game, three letters ----------
+// Keyboard: letters, Backspace, arrows, Enter; on the Turemin: menu knob turn/press, knobs 1-3 letters, knob 4 done.
+const HS_ABC = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-*", HS_LOWER = ["duel", "touch", "form"];
+const HS_UNIT = { duel: " ms", ski: " m", touch: " s", form: " s" };
+const hsUI = {
+  state: 0, key: "", score: 0, rank: -1, pos: 0, let: [0, 0, 0], tables: {}, pending: {},
+  better(key, a, b) { return HS_LOWER.includes(key) ? a < b : a > b; },
+  localTable(key) { try { return JSON.parse(localStorage.getItem("turemin-hs-" + key) || "[]"); } catch (e) { return []; } },
+  localRank(key, score) { const t = this.localTable(key); for (let i = 0; i < 10; i++) if (!t[i] || this.better(key, score, t[i].score)) return i; return -1; },
+  submit(key, score) {
+    score = Math.round(score); if (!(score > 0)) return;
+    this.key = key; this.score = score;
+    if (linked) send(`hs check ${key} ${score}`);
+    else { const r = this.localRank(key, score); if (r >= 0) this.ask(r); }
+  },
+  ask(rank) { this.rank = rank; this.state = 1; this.pos = 0; this.at = performance.now(); tur(72, 200); },
+  name() { return this.let.map(i => HS_ABC[i]).join(""); },
+  turn(d) { if (this.state !== 1) return; this.let[this.pos] = (this.let[this.pos] + (d > 0 ? 1 : HS_ABC.length - 1)) % HS_ABC.length; blip(1400, 8); },
+  press() { if (this.state === 1) { blip(900, 30); if (++this.pos >= 3) this.save(); } else if (this.state === 2) this.state = 0; },
+  save() {
+    const name = this.name();
+    if (linked) { this.tables[this.key] = []; send(`hs save ${this.key} ${this.score} ${name}`); }
+    else { const t = this.localTable(this.key); t.splice(this.rank, 0, { name, score: this.score }); t.length = Math.min(t.length, 10);
+           try { localStorage.setItem("turemin-hs-" + this.key, JSON.stringify(t)); } catch (e) {} this.tables[this.key] = t; }
+    this.state = 2; this.at = performance.now(); tur(84, 500);
+  },
+  key_(e) {  // keyboard while asking
+    if (this.state === 2) { if (e.code === "Space" || e.code === "Enter") this.state = 0; return true; }
+    if (this.state !== 1) return false;
+    const ch = e.key.length === 1 ? e.key.toUpperCase() : "";
+    if (ch && HS_ABC.includes(ch)) { this.let[this.pos] = HS_ABC.indexOf(ch); this.press(); }
+    else if (e.code === "Backspace") this.pos = Math.max(0, this.pos - 1);
+    else if (e.code === "ArrowUp") this.turn(-1); else if (e.code === "ArrowDown") this.turn(1);
+    else if (e.code === "Enter" || e.code === "Space") this.press();
+    return true;
+  },
+  line(p) {  // "HS rank <key> <r>" | "HS <key> <i> <ABC> <score>" | "HS <key> end"
+    if (p[1] === "rank") { if (p[2] === this.key && +p[3] >= 0) this.ask(+p[3]); return; }
+    if (p[1] === "saved") return;
+    const key = p[1];
+    if (p[2] === "end") { this.tables[key] = this.pending[key] || []; this.pending[key] = []; return; }
+    (this.pending[key] = this.pending[key] || [])[+p[2] - 1] = { name: p[3], score: +p[4] };
+  },
+  draw(W, H) {
+    const now = performance.now(), gm = GAMES.find(x => x.key === this.key);
+    text(gm ? gm.name : "", W / 2, H * 0.12, 22, C("muted"), 500);
+    if (this.state === 1) {
+      text("NEW HIGH SCORE!", W / 2, H * 0.24, 56, Math.floor(now / 300) % 2 ? C("amber") : C("text"), 800);
+      text(`#${this.rank + 1}   ${this.score}${HS_UNIT[this.key] || ""}`, W / 2, H * 0.33, 34, C("text"), 600);
+      for (let i = 0; i < 3; i++) {
+        const x = W / 2 + (i - 1) * 110, y = H * 0.48, cur = i === this.pos;
+        g.strokeStyle = cur ? C("amber") : C("line"); g.lineWidth = 4; g.strokeRect(x - 45, y - 60, 90, 110);
+        if (!cur || Math.floor(now / 250) % 3) text(HS_ABC[this.let[i]], x, y + 20, 80, cur ? C("amber") : C("text"), 800);
+      }
+      text("type your initials · or the Turemin knob: turn = letter, press = next", W / 2, H * 0.68, 20, C("muted"), 400);
+    } else {
+      text("HALL OF FAME", W / 2, H * 0.22, 48, C("amber"), 800);
+      const t = this.tables[this.key] || [];
+      for (let i = 0; i < 10; i++) {
+        const e = t[i], y = H * 0.3 + i * Math.min(42, H * 0.055), me = i === this.rank;
+        g.font = `${me ? 800 : 500} 28px ui-monospace, Menlo, monospace`; g.fillStyle = me ? C("amber") : i === 0 ? C("text") : C("muted");
+        g.textAlign = "left"; g.fillText(`${String(i + 1).padStart(2)}  ${e ? e.name : "---"}`, W / 2 - 220, y);
+        g.textAlign = "right"; g.fillText(e ? `${e.score}${HS_UNIT[this.key] || ""}` : "", W / 2 + 220, y);
+      }
+      text("Space: go on", W / 2, H * 0.92, 18, C("muted"), 400);
+      if (now - this.at > 15000) this.state = 0;
+    }
+  },
+};
+
+// ---------- menu and loop ----------
+const menuStep = H => Math.min(58, (H * 0.58) / visible().length);
+const GAMES = [pong, flappy, duel, ski, rocket, banditos, beer, tick, touch, form, runner, police, disco, diva, mandala, scanner];
+const NORMAL = [pong, flappy, duel, ski, rocket, banditos, beer, tick, touch, form];
+const PARTY = [scanner, runner, form, police, disco, diva, mandala, banditos, beer, tick, touch];  // = webList() on the board
+const visible = () => alles1 ? PARTY : NORMAL;
+function start(gm) { game = gm; if (gm) menuSel = Math.max(0, visible().indexOf(gm)); if (gm) gm.reset(); if (snow) snowSet(0, 0); applySound(); keysEl.textContent = gm ? `${gm.keys} · Esc: menu · F: full screen · S: Turemin sound` : "1 – 9, 0: choose a game · F: full screen"; }
+addEventListener("keydown", e => {
+  ac = ac || new AudioContext();
+  if (hsUI.state && hsUI.key_(e)) { e.preventDefault(); return; }
+  if (e.code === "Space") { e.preventDefault(); if (game) game.action(); }
+  if (e.code === "Escape") start(null);
+  const d = e.code.startsWith("Digit") ? +e.code.slice(5) : -1, n = d === 0 ? 10 : d;
+  if (game === touch && n >= 1) touch.knob(n);  // Do Not Touch: 1-4 = the four knobs
+  if (game === scanner) { const k = { KeyG: 1, KeyR: 2, KeyT: 3, ArrowLeft: 1, ArrowRight: 2, KeyZ: 3 }[e.code]; if (k) scanner.knob(k); if (e.code === "KeyB") scMode = scMode ? 0 : 1; }
+  if (!game && n >= 1 && n <= visible().length) start(visible()[n - 1]);
+  if (!game && (e.code === "ArrowDown" || e.code === "ArrowUp")) menuSel = (menuSel + (e.code === "ArrowDown" ? 1 : visible().length - 1)) % visible().length;
+  if (!game && e.code === "Enter") start(visible()[menuSel]);
+  if (e.code === "KeyF") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  if (e.code === "KeyS") { turSound = !turSound; send(turSound ? "set mute 0" : "set mute 1"); }
+});
+cv.addEventListener("click", e => {
+  if (game) return;
+  const i = Math.floor((e.clientY - innerHeight * 0.36) / menuStep(innerHeight));
+  if (i >= 0 && i < visible().length) start(visible()[i]);
+});
+start(location.pathname.endsWith("/pong") ? pong : null);
+
+let last = performance.now();
+function loop(now) {
+  const dpr = devicePixelRatio || 1, W = innerWidth, H = innerHeight;
+  if (cv.width !== W * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  cssCache = {};
+  g.fillStyle = C("bg"); g.fillRect(0, 0, W, H);
+  if (hsUI.state) hsUI.draw(W, H);
+  else if (game) game.frame(now, dt, W, H);
+  else {
+    if (alles1) drawCostume(W / 2, H * 0.17, Math.min(220, W * 0.22), portal, Math.sin(now / 900));
+    else drawBird(W / 2, H * 0.18, Math.min(260, W * 0.3), Math.sin(now / 300) * 30, "#ffffff");
+    text(alles1 ? `ALLES1 · ${PORTALS[portal][0].toUpperCase()}` : "TUREMIN GAMES", W / 2, H * 0.3, 34, C("text"), 300);
+    const step = menuStep(H);
+    visible().forEach((gm, i) => text(`${i < 10 ? (i + 1) % 10 : "·"}   ${gm.name}`, W / 2, H * 0.36 + i * step + 40, Math.min(28, step * 0.5), i === menuSel ? C("orange") : C("text"), 600));
+    text("press 1 – 9, 0 (or click)", W / 2, H * 0.36 + visible().length * step + 40, 16, C("muted"), 400);
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

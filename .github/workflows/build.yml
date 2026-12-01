@@ -1,0 +1,77 @@
+# Builds TureminOS on GitHub: every push and pull request -> turemin.bin as an artifact of the run (Actions tab).
+# A tag (e.g. v1.17.1-mine.1) also creates a release of this repository with the image.
+# Community builds are not signed: a Turemin installs them over USB (turemin.com/flash), not over the WiFi updater.
+name: build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write  # only used by the release step on tags
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      ARDUINO_DIRECTORIES_USER: ${{ github.workspace }}/.arduino
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Arduino core and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            .arduino
+          key: arduino-esp32-3.3.12-libs-v1
+
+      - name: Install arduino-cli 1.5.1
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/v1.5.1/install.sh | BINDIR="$HOME/bin" sh -s 1.5.1
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Install core and libraries
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          # tool downloads sometimes fail on a fresh runner (e.g. "server returned 618"): try again
+          for i in 1 2 3 4 5; do arduino-cli core install esp32:esp32@3.3.12 && break; [ $i = 5 ] && exit 1; echo "retry $i"; sleep $((i * 15)); done
+          arduino-cli lib install "Adafruit_VL53L0X@1.2.5" "Async TCP@3.5.0" "ESP Async WebServer@3.12.1" "ArduinoJson@7.4.3" "LovyanGFX@1.2.32"
+          if [ ! -d .arduino/libraries/Arduino-STK ]; then
+            git clone https://github.com/pschatzmann/Arduino-STK.git /tmp/Arduino-STK
+            git -C /tmp/Arduino-STK checkout 0e53d4f5ba8f054e662bd2c1fbf37405cc2393bb
+            mkdir -p .arduino/libraries/Arduino-STK
+            cp -R /tmp/Arduino-STK/src /tmp/Arduino-STK/library.properties /tmp/Arduino-STK/LICENSE /tmp/Arduino-STK/README.md .arduino/libraries/Arduino-STK/
+          fi
+
+      - name: Build (release style, unsigned)
+        env:
+          ALLOW_NO_CHANGELOG: "1"
+        run: |
+          V="${GITHUB_REF_NAME}"
+          echo "$V" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+' && V=$(echo "$V" | grep -Eo '^v[0-9]+\.[0-9]+\.[0-9]+') || V=v0.0.0
+          tools/build_release.sh "$V"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tureminos-${{ github.sha }}
+          path: |
+            dist/turemin.bin
+            dist/version.json
+          retention-days: 30
+
+      - name: Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/turemin.bin dist/version.json \
+            --title "TureminOS community build ${GITHUB_REF_NAME}" \
+            --notes "Community build from ${GITHUB_REPOSITORY}@${GITHUB_SHA::7}. Install over USB at turemin.com/flash (not signed: the WiFi updater does not take it)."

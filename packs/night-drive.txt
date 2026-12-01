@@ -1,0 +1,11 @@
+# Sound pack: one sound per line "Name | key=value key=value ..." (like the factory presets in presets.ino).
+# tools/make_packs.py checks every key against params.h and writes web/packs/<file>.json + index.json.
+@id night-drive
+@name Night Drive
+@desc Six sounds for late hours: warm keys, a dream pad, an 8-bit hero, a didgeridoo, a tape choir and an alien radio.
+Lo-Fi Keys | wave=16 fxcrush=1 crbits=12 crrate=2 dtype=1 dwow=0.8 dmix=0.25 dtime=380 dfb=0.3 rmix=0.3 rsize=0.7 scale=3 lo=48 oct=2 s2tgt=5 s2min=0.2 s2max=0.7 pcat=5 picon=14
+Dream Pad | wave=20 wtbank=2 wtpos=0.4 uni=0.6 att=900 rel=2500 fxchor=1 chmix=0.6 shimmer=0.3 rmix=0.6 rsize=0.95 scale=3 lo=48 oct=2 s2tgt=13 s2min=0.1 s2max=0.9 pcat=4 picon=9
+8-Bit Hero | wave=3 pw=0.25 arp=1 chord=0 arpdiv=4 bpm=140 gate=0.6 att=1 dec=80 sus=0.6 rel=60 scale=3 lo=60 oct=2 s2tgt=22 s2min=0.1 s2max=0.5 pcat=9 picon=12
+Didgeridoo | wave=2 fxform=1 fvowel=0.2 fmix=1 cut=900 res=0.3 drive=0.2 vibr=4 vibd=0.05 scale=0 lo=33 oct=0.25 att=80 rel=300 s2tgt=25 s2min=0 s2max=0.6 pcat=8 picon=17
+Tape Choir | wave=18 dtype=1 dwow=1 dmix=0.3 dtime=300 dfb=0.25 rmix=0.5 rsize=0.85 scale=3 lo=48 oct=2 s2tgt=5 s2min=0.3 s2max=0.9 pcat=8 picon=17
+Alien Radio | wave=22 thbri=0.9 thwave=0.7 flfo=1 fldepth=0.6 flrate=3 flshape=4 cut=1800 res=0.6 fxcrush=1 crbits=8 dmix=0.35 dtime=180 dfb=0.6 dpong=1 scale=0 lo=60 oct=3 s2tgt=15 s2min=0.2 s2max=1 pcat=10 picon=19

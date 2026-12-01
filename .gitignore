@@ -1,0 +1,6 @@
+sketches/synth_wifi/config.h
+sketches/synth_wifi/build/
+.arduino/
+dist/
+__pycache__/
+.DS_Store
